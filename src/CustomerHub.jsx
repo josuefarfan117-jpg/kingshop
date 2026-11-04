@@ -4,7 +4,7 @@ import {
   Home, ShoppingBag, Gift, Wallet, User, MessageCircle, Users, ChevronRight, ChevronLeft,
   Copy, Check, X, ArrowLeft, Menu, LogOut, TrendingUp, TrendingDown, Star,
   Clock, Package, Sparkles, ChevronDown, ChevronUp, Plus, Minus, Lock, Eye, EyeOff,
-  Banknote, Landmark, MapPin, Tag,
+  Banknote, Landmark, MapPin, Tag, ShieldCheck,
 } from "lucide-react";
 import {
   registerCustomer, signInCustomer, signOutCustomer,
@@ -212,6 +212,27 @@ async function cotizarEnvio(lat, lng) {
 }
 
 /* ----------------------------------------------------------------------------
+   COMISIÓN DE SEGURO DE PRODUCTO
+   Cuota fija y OBLIGATORIA por cada artículo del pedido (no es opcional, así
+   que en pantalla solo se notifica). Cubre la reposición del producto en caso
+   de robo por parte del repartidor o decomiso por autoridades.
+   - La cuota vigente se guarda en el pedido (pedidos.insurance_per_item), así
+     que si el admin cambia cantidades el seguro se recalcula solo, y si un día
+     cambia la cuota los pedidos viejos conservan la que se les cobró.
+   - NO se mezcla con el total de productos: no genera puntos ni se cubre con
+     crédito de recompensas (igual que el envío).
+   IMPORTANTE: si cambias este monto, cámbialo también en Supabase
+   (tabla envio_ajustes, columna seguro_por_articulo).
+---------------------------------------------------------------------------- */
+const SEGURO_POR_ARTICULO = 25;
+function countItems(items) {
+  return (items || []).reduce((sum, i) => sum + (Number(i.qty) || 0), 0);
+}
+function seguroDe(items, cuota) {
+  return typeof cuota === "number" && isFinite(cuota) && cuota > 0 ? cuota * countItems(items) : 0;
+}
+
+/* ----------------------------------------------------------------------------
    FECHAS EN HORA DE MÉXICO
    Antes se usaba new Date().toISOString().slice(0, 10), que da la fecha en UTC.
    México (Jalisco) va 6 horas atrás de UTC, así que desde las 6:00 pm el "día"
@@ -273,17 +294,43 @@ async function saveOrderShipping(pedidoId, shippingCost) {
     return { ok: false, error: String(e?.message || e) };
   }
 }
+async function saveOrderInsurance(pedidoId, cuota) {
+  if (pedidoId == null || typeof cuota !== "number" || !isFinite(cuota) || cuota <= 0) return { ok: true, skipped: true };
+  try {
+    // La función de Supabase guarda la cuota vigente de config_envio (no confía en lo que mande el navegador).
+    const rpc = await supabase.rpc("guardar_seguro_pedido", { p_pedido_id: pedidoId });
+    if (!rpc.error && rpc.data === true) return { ok: true };
+    if (rpc.error) console.warn("saveOrderInsurance (rpc):", rpc.error.message);
+    // Respaldo (si quien guarda es el admin): escritura directa.
+    const { data, error } = await supabase.from("pedidos").update({ insurance_per_item: cuota }).eq("id", pedidoId).select("id");
+    if (error) { console.warn("saveOrderInsurance:", error.message); return { ok: false, error: error.message }; }
+    if (!data || data.length === 0) return { ok: false, error: "sin_permiso" };
+    return { ok: true };
+  } catch (e) {
+    console.warn("saveOrderInsurance:", e);
+    return { ok: false, error: String(e?.message || e) };
+  }
+}
 async function attachShippingCosts(orders) {
   try {
     const ids = [...new Set((orders || []).map((o) => o.dbOrderId).filter((id) => id != null))];
     if (ids.length === 0) return orders;
     const costById = {};
     const rowById = {};
+    const seguroById = {};
+    // Si todavía no se corrió el SQL de la columna insurance_per_item, se
+    // reintenta sin ella para no perder envío ni horas (todo sigue como antes).
+    let cols = "id, shipping_cost, insurance_per_item, created_at, confirmed_at";
     for (let i = 0; i < ids.length; i += 150) {
-      const { data, error } = await supabase.from("pedidos").select("id, shipping_cost, created_at, confirmed_at").in("id", ids.slice(i, i + 150));
+      let { data, error } = await supabase.from("pedidos").select(cols).in("id", ids.slice(i, i + 150));
+      if (error && cols.includes("insurance_per_item")) {
+        cols = "id, shipping_cost, created_at, confirmed_at";
+        ({ data, error } = await supabase.from("pedidos").select(cols).in("id", ids.slice(i, i + 150)));
+      }
       if (error) { console.warn("attachShippingCosts:", error.message); return orders; }
       for (const row of data || []) {
         if (row.shipping_cost !== null && row.shipping_cost !== undefined) costById[row.id] = Number(row.shipping_cost);
+        if (row.insurance_per_item !== null && row.insurance_per_item !== undefined) seguroById[row.id] = Number(row.insurance_per_item);
         rowById[row.id] = row;
       }
     }
@@ -291,6 +338,7 @@ async function attachShippingCosts(orders) {
       let next = o;
       if (o.dbOrderId != null && rowById[o.dbOrderId]?.created_at) next = { ...next, orderTime: rowById[o.dbOrderId].created_at };
       if (o.dbOrderId != null && typeof costById[o.dbOrderId] === "number") next = { ...next, shippingCost: costById[o.dbOrderId] };
+      if (o.dbOrderId != null && typeof seguroById[o.dbOrderId] === "number") next = { ...next, insuranceRate: seguroById[o.dbOrderId] };
       // Corrige la fecha: si la que traía el pedido era la fecha UTC de su
       // created_at / confirmed_at, la cambia por la fecha en hora de México.
       const row = o.dbOrderId != null ? rowById[o.dbOrderId] : null;
@@ -958,7 +1006,8 @@ function buildCartMessage(cartList, pricing, checkout) {
   });
   let message = `Hola, quiero hacer este pedido:\n\n${blocks.join("\n\n")}\n\nSubtotal: ${formatMoney(pricing.total)}`;
   const envio = checkout && typeof checkout.shippingCost === "number" ? checkout.shippingCost : null;
-  const labelTotal = envio !== null ? "Total de productos" : "Total a pagar";
+  const seguro = checkout && typeof checkout.insurance === "number" && checkout.insurance > 0 ? checkout.insurance : 0;
+  const labelTotal = envio !== null || seguro > 0 ? "Total de productos" : "Total a pagar";
   if (checkout && checkout.creditUsed > 0) {
     // El mensaje de WhatsApp lleva el desglose para que quien atiende cobre
     // exactamente lo que el cliente vio en pantalla.
@@ -967,11 +1016,15 @@ function buildCartMessage(cartList, pricing, checkout) {
   } else {
     message += `\n${labelTotal}: ${formatMoney(pricing.total)}`;
   }
+  const baseProductos = checkout && checkout.creditUsed > 0 ? checkout.toPay : pricing.total;
+  if (seguro > 0) {
+    message += `\nComisión de seguro de producto (${checkout.insuranceQty} x ${formatMoney(checkout.insuranceRate)}): ${formatMoney(seguro)}`;
+  }
   if (envio !== null) {
-    const baseProductos = checkout.creditUsed > 0 ? checkout.toPay : pricing.total;
     message += `\nEnvío: ${formatMoney(envio)}`;
-    message += `\nTOTAL A PAGAR (con envío): ${formatMoney(baseProductos + envio)}`;
+    message += `\nTOTAL A PAGAR (con envío${seguro > 0 ? " y seguro" : ""}): ${formatMoney(baseProductos + envio + seguro)}`;
   } else {
+    if (seguro > 0) message += `\nTOTAL A PAGAR (con seguro, sin envío): ${formatMoney(baseProductos + seguro)}`;
     message += `\n\n(El costo de envío se cotiza aparte según la zona de entrega.)`;
   }
   if (checkout) {
@@ -1928,6 +1981,7 @@ export default function CustomerHub() {
       address: checkout?.address || "",
       reference: checkout?.reference || "",
       shippingCost: typeof checkout?.shippingCost === "number" ? checkout.shippingCost : null,
+      insuranceRate: typeof checkout?.insuranceRate === "number" ? checkout.insuranceRate : null,
     };
     if (currentUser) {
       // CRÉDITO DE TIENDA: se aplica completo (el cliente no elige el monto),
@@ -2012,6 +2066,8 @@ export default function CustomerHub() {
 
       // Guarda el costo de envío en el pedido (no bloquea ni cancela nada si falla).
       await saveOrderShipping(result.pedidoId, delivery.shippingCost);
+      // Guarda la cuota del seguro de producto (igual: no bloquea nada si falla).
+      await saveOrderInsurance(result.pedidoId, delivery.insuranceRate);
 
       setOrderSyncState(customer.id, localOrderId, { dbOrderId: result.pedidoId, syncError: null, synced: true });
       refreshMyOrders(customer.id); // trae el id real y deja el historial igual al de Supabase
@@ -2030,7 +2086,7 @@ export default function CustomerHub() {
     savePendingOrderToSupabase(currentUser, order.id, {
       items: order.items, subtotal: order.subtotal, creditUsed: order.creditUsed || 0,
       total: order.total, pointsEarned: order.pointsEarned,
-      delivery: { paymentMethod: order.paymentMethod, address: order.address, reference: order.reference, shippingCost: order.shippingCost },
+      delivery: { paymentMethod: order.paymentMethod, address: order.address, reference: order.reference, shippingCost: order.shippingCost, insuranceRate: order.insuranceRate },
     });
   }
 
@@ -4626,7 +4682,9 @@ function CheckoutView({ cartList, pricing, checkoutInfo, setCheckoutInfo, credit
   const creditUsed = checkoutInfo.useCredit ? creditAppliedFor(pricing.total, creditAvailable) : 0;
   const cappedByRule = checkoutInfo.useCredit && creditAvailable > creditCap;
   const toPay = pricing.total - creditUsed;
-  const message = buildCartMessage(cartList, pricing, { ...checkoutInfo, creditUsed, toPay, shippingCost });
+  const insuranceQty = countItems(cartList);
+  const insurance = SEGURO_POR_ARTICULO * insuranceQty;
+  const message = buildCartMessage(cartList, pricing, { ...checkoutInfo, creditUsed, toPay, shippingCost, insurance, insuranceQty, insuranceRate: SEGURO_POR_ARTICULO });
 
   function paymentIcon(icon) {
     if (icon === "cash") return <Banknote size={18} />;
@@ -4640,7 +4698,7 @@ function CheckoutView({ cartList, pricing, checkoutInfo, setCheckoutInfo, credit
       setTouched(true);
       return;
     }
-    onConfirm({ ...checkoutInfo, shippingCost });
+    onConfirm({ ...checkoutInfo, shippingCost, insuranceRate: SEGURO_POR_ARTICULO });
     navigateAfterConfirm();
   }
 
@@ -4773,13 +4831,33 @@ function CheckoutView({ cartList, pricing, checkoutInfo, setCheckoutInfo, credit
         </div>
       </div>
 
-      <div className="ch-card" style={{ marginTop: creditAvailable > 0 ? 12 : 20 }}>
+      {/* Aviso de comisión de seguro de producto: es obligatoria, por eso solo
+          se notifica (sin casilla para aceptar o rechazar). */}
+      <div className="ch-card" style={{ marginTop: 14, borderColor: "var(--gold-dim)", background: "rgba(212,175,106,0.06)" }}>
+        <div style={{ display: "flex", gap: 10, alignItems: "flex-start" }}>
+          <ShieldCheck size={18} color="var(--gold)" style={{ flexShrink: 0, marginTop: 1 }} />
+          <div style={{ flex: 1 }}>
+            <div style={{ fontSize: 13.5, fontWeight: 600 }}>Comisión de seguro de producto</div>
+            <div style={{ fontSize: 12, color: "var(--text-dim)", lineHeight: 1.55, marginTop: 4 }}>
+              Cada artículo de tu pedido lleva una cuota de <strong>{formatMoney(SEGURO_POR_ARTICULO)}</strong> que lo asegura contra
+              robo por parte del repartidor o decomiso por parte de autoridades. Si algo así llegara a pasar,
+              <strong> la reposición de tu producto no tiene ningún costo para ti</strong>.
+            </div>
+            <div style={{ fontSize: 12, color: "var(--gold)", marginTop: 8, lineHeight: 1.5 }}>
+              {insuranceQty} artículo{insuranceQty === 1 ? "" : "s"} × {formatMoney(SEGURO_POR_ARTICULO)} = <strong>{formatMoney(insurance)}</strong>. Esta cuota es obligatoria y ya está incluida en tu total.
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div className="ch-card" style={{ marginTop: 12 }}>
         <Row label="Subtotal del pedido" value={formatMoney(pricing.total)} />
         {creditUsed > 0 && (
           <Row label="Crédito de recompensas aplicado" value={"–" + formatMoney(creditUsed)} />
         )}
+        <Row label={`Comisión de seguro de producto (${insuranceQty} × ${formatMoney(SEGURO_POR_ARTICULO)})`} value={formatMoney(insurance)} />
         {shippingCost !== null && <Row label="Envío" value={formatMoney(shippingCost)} />}
-        <Row label="Total a pagar" value={formatMoney(toPay + (shippingCost ?? 0))} bold />
+        <Row label="Total a pagar" value={formatMoney(toPay + (shippingCost ?? 0) + insurance)} bold />
         {creditUsed > 0 && creditAvailable - creditUsed > 0 && (
           <div style={{ fontSize: 11.5, color: "var(--gold)", paddingTop: 6 }}>
             Te quedan {formatMoney(creditAvailable - creditUsed)} de crédito para tu siguiente pedido.
@@ -4813,8 +4891,9 @@ function OrderSuccessView({ order, onDone }) {
         {order.items.map((it, i) => <Row key={i} label={`${it.qty} x ${it.name}`} value="" />)}
         <Row label="Subtotal" value={formatMoney(order.subtotal ?? order.pricing.total)} />
         {order.creditUsed > 0 && <Row label="Crédito de recompensas" value={"–" + formatMoney(order.creditUsed)} />}
+        {seguroDe(order.items, order.insuranceRate) > 0 && <Row label={`Comisión de seguro de producto (${countItems(order.items)} × ${formatMoney(order.insuranceRate)})`} value={formatMoney(seguroDe(order.items, order.insuranceRate))} />}
         {typeof order.shippingCost === "number" && <Row label="Envío" value={formatMoney(order.shippingCost)} />}
-        <Row label="Total a pagar" value={formatMoney((order.total ?? order.pricing.total) + (typeof order.shippingCost === "number" ? order.shippingCost : 0))} bold />
+        <Row label="Total a pagar" value={formatMoney((order.total ?? order.pricing.total) + (typeof order.shippingCost === "number" ? order.shippingCost : 0) + seguroDe(order.items, order.insuranceRate))} bold />
         {order.pointsEarned !== null && <Row label="Puntos obtenidos" value={"+" + formatPoints(order.pointsEarned)} bold />}
       </div>
 
@@ -4877,6 +4956,9 @@ function OrdersView({ orders, transactions, onGoHistory, onRetrySync }) {
               {o.creditUsed > 0 && <Row label="Subtotal" value={formatMoney(o.subtotal ?? o.total)} />}
               {o.creditUsed > 0 && <Row label="Crédito de recompensas" value={"–" + formatMoney(o.creditUsed)} />}
               <Row label={o.creditUsed > 0 ? "Total a pagar" : "Total"} value={formatMoney(o.total)} />
+              {seguroDe(o.items, o.insuranceRate) > 0 && <Row label={`Comisión de seguro de producto (${countItems(o.items)} × ${formatMoney(o.insuranceRate)})`} value={formatMoney(seguroDe(o.items, o.insuranceRate))} />}
+              {typeof o.shippingCost === "number" && <Row label="Envío" value={formatMoney(o.shippingCost)} />}
+              {(seguroDe(o.items, o.insuranceRate) > 0 || typeof o.shippingCost === "number") && <Row label="Total con envío y seguro" value={formatMoney(o.total + (typeof o.shippingCost === "number" ? o.shippingCost : 0) + seguroDe(o.items, o.insuranceRate))} bold />}
               <Row label="Puntos obtenidos" value={"+" + formatPoints(o.pointsEarned)} bold />
               {o.paymentMethod && <Row label="Pago" value={PAYMENT_METHODS.find((m) => m.id === o.paymentMethod)?.label || o.paymentMethod} />}
               {o.address && (
@@ -5266,6 +5348,12 @@ function AdminOrdersTab({ stats, customers, onConfirmOrder, onCancelOrder, onUpd
                 <span style={{ color: "var(--text-dim)" }}>{order.creditUsed > 0 ? "Cobrar al cliente" : "Total"}</span>
                 <span className="ch-serif" style={{ color: "var(--gold)" }}>{formatMoney(order.total)}</span>
               </div>
+              {seguroDe(order.items, order.insuranceRate) > 0 && (
+                <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13, marginTop: 6 }}>
+                  <span style={{ color: "var(--text-dim)" }}>Comisión de seguro ({countItems(order.items)} × {formatMoney(order.insuranceRate)})</span>
+                  <span>{formatMoney(seguroDe(order.items, order.insuranceRate))}</span>
+                </div>
+              )}
               {typeof order.shippingCost === "number" ? (
                 <>
                   <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13, marginTop: 6 }}>
@@ -5273,8 +5361,8 @@ function AdminOrdersTab({ stats, customers, onConfirmOrder, onCancelOrder, onUpd
                     <span>{formatMoney(order.shippingCost)}</span>
                   </div>
                   <div style={{ display: "flex", justifyContent: "space-between", fontSize: 14, marginTop: 6 }}>
-                    <span style={{ color: "var(--text-dim)" }}>Total con envío</span>
-                    <span className="ch-serif" style={{ color: "var(--gold)" }}>{formatMoney(order.total + order.shippingCost)}</span>
+                    <span style={{ color: "var(--text-dim)" }}>Total con envío{seguroDe(order.items, order.insuranceRate) > 0 ? " y seguro" : ""}</span>
+                    <span className="ch-serif" style={{ color: "var(--gold)" }}>{formatMoney(order.total + order.shippingCost + seguroDe(order.items, order.insuranceRate))}</span>
                   </div>
                 </>
               ) : order.origin !== "whatsapp" ? (
@@ -5342,7 +5430,7 @@ function AdminOrdersTab({ stats, customers, onConfirmOrder, onCancelOrder, onUpd
               <span style={{ color: statusColor(o.status), fontWeight: 600 }}>{o.status}</span>
             </div>
             <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5, color: "var(--text-faint)", marginTop: 2 }}>
-              <span>{formatDate(o.date)}{o.orderTime ? ` · ${formatTime(o.orderTime)}` : ""} · {o.origin === "whatsapp" ? "WhatsApp" : "Página"} · {(o.items || []).reduce((s, i) => s + i.qty, 0)} pzs{typeof o.shippingCost === "number" ? ` · Envío ${formatMoney(o.shippingCost)}` : ""}</span>
+              <span>{formatDate(o.date)}{o.orderTime ? ` · ${formatTime(o.orderTime)}` : ""} · {o.origin === "whatsapp" ? "WhatsApp" : "Página"} · {(o.items || []).reduce((s, i) => s + i.qty, 0)} pzs{typeof o.shippingCost === "number" ? ` · Envío ${formatMoney(o.shippingCost)}` : ""}{seguroDe(o.items, o.insuranceRate) > 0 ? ` · Seguro ${formatMoney(seguroDe(o.items, o.insuranceRate))}` : ""}</span>
               <span>{formatMoney(o.total)}</span>
             </div>
           </div>

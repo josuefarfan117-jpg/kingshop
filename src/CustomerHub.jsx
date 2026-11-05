@@ -422,7 +422,7 @@ export let MODELS = [
     subtitle: "4000 Puffs",
     icon: "📦",
     priceSingle: 350,
-    priceDuo: 500,
+    priceDuo: 650,
     specs: [{ label: "Puffs", value: "Hasta 4000" }],
     flavors: [
       { name: "Blueberry Cherry", stock: 11 },
@@ -466,7 +466,7 @@ export let MODELS = [
     subtitle: "36000 Puffs",
     icon: "⚡",
     priceSingle: 500,
-    priceDuo: 850,
+    priceDuo: 900,
     specs: [{ label: "Puffs", value: "Hasta 36000" }],
     flavors: [
       { name: "Blue Razz Ice", stock: 33 },
@@ -494,7 +494,7 @@ export let MODELS = [
     name: "Waka So Pro",
     subtitle: "15000 Puffs",
     icon: "🌟",
-    priceSingle: 400,
+    priceSingle: 425,
     priceDuo: 750,
     specs: [{ label: "Puffs", value: "Hasta 15000" }],
     flavors: [
@@ -563,8 +563,8 @@ export let MODELS = [
     name: "Geek Bar Clear",
     subtitle: "50000 Puffs",
     icon: "🍑",
-    priceSingle: 600,
-    priceDuo: 1000,
+    priceSingle: 650,
+    priceDuo: 1100,
     specs: [{ label: "Puffs", value: "Hasta 50000" }],
     flavors: [
       { name: "Banana Ice", stock: 9 },
@@ -625,8 +625,8 @@ export let MODELS = [
     name: "Geek Bar Pulse X",
     subtitle: "25000 Puffs",
     icon: "🚀",
-    priceSingle: 500,
-    priceDuo: 850,
+    priceSingle: 550,
+    priceDuo: 900,
     specs: [{ label: "Puffs", value: "Hasta 25000" }],
     flavors: [
       { name: "Acapulcoco", stock: 38 },

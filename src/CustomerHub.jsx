@@ -57,6 +57,51 @@ function playBell(times = 3) {
 const ADMIN_POLL_MS = 20000; // cada cuánto revisa pedidos nuevos el panel
 
 
+/* ----------------------------------------------------------------------------
+   PAUSA DEL SITIO (solo la controla el desarrollador)
+   Un interruptor remoto: la fila id=1 de la tabla `site_status` en Supabase.
+   No existe ningún botón, menú, texto ni pantalla de configuración para esto
+   ni del lado del cliente ni del administrador: se cambia únicamente desde el
+   SQL Editor de Supabase (ver site_status.sql).
+   - paused = true  -> toda la app se reemplaza por una pantalla neutra.
+   - Si la consulta falla (sin red, tabla ausente), el sitio sigue funcionando:
+     una falla de conexión nunca debe frenar la tienda por accidente.
+   Se revisa al abrir, cada minuto y al volver a la pestaña.
+---------------------------------------------------------------------------- */
+const SITE_STATUS_POLL_MS = 60000;
+function useSitePaused() {
+  const [paused, setPaused] = useState(false);
+  useEffect(() => {
+    let active = true;
+    async function check() {
+      try {
+        const { data, error } = await supabase.from("site_status").select("paused").eq("id", 1).maybeSingle();
+        if (!active || error || !data) return;
+        setPaused(data.paused === true);
+      } catch (e) { /* fail-open: ante cualquier error el sitio sigue normal */ }
+    }
+    check();
+    const timer = window.setInterval(check, SITE_STATUS_POLL_MS);
+    const onVisible = () => { if (document.visibilityState === "visible") check(); };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => { active = false; window.clearInterval(timer); document.removeEventListener("visibilitychange", onVisible); };
+  }, []);
+  return paused;
+}
+
+function PausedScreen() {
+  return (
+    <div className="ch-agegate">
+      <LogoMark style={{ width: 92, height: 92, fontSize: 30, margin: "0 auto 18px" }} />
+      <h1 className="ch-serif" style={{ fontSize: 22, margin: "0 0 10px" }}>Volvemos en un momento</h1>
+      <p style={{ color: "var(--text-dim)", fontSize: 14, maxWidth: 300, margin: "0 auto" }}>
+        Estamos haciendo unos ajustes. Intenta de nuevo en un rato.
+      </p>
+    </div>
+  );
+}
+
+
 /* ============================================================================
    MODELOS DE DATOS (forma prevista para una futura API/backend)
    User, Customer, Product, Order, OrderItem, PointTransaction, Reward,
@@ -1514,6 +1559,7 @@ function ArtIcon({ kind, className }) {
 ============================================================================ */
 
 export default function CustomerHub() {
+  const sitePaused = useSitePaused();
   const [customers, setCustomers] = useState(INITIAL_CUSTOMERS);
   const [transactions, setTransactions] = useState(INITIAL_TRANSACTIONS);
   const [orders, setOrders] = useState(INITIAL_ORDERS);
@@ -2678,7 +2724,9 @@ export default function CustomerHub() {
     <div className="ch-root">
       <GlobalStyle />
 
-      {!ageVerified ? (
+      {sitePaused ? (
+        <PausedScreen />
+      ) : !ageVerified ? (
         <AgeGate denied={ageDenied} onConfirm={confirmAge} />
       ) : (
       <>

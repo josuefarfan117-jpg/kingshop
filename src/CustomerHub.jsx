@@ -1,3 +1,62 @@
+/* ████████████████████████████████████████████████████████████████████████████
+   ⚠️  NOTA PARA CUALQUIER AGENTE / DESARROLLADOR QUE LEA ESTE ARCHIVO  ⚠️
+   (Léela completa ANTES de tocar nada. No afecta el funcionamiento del código.)
+
+   ESTE ARCHIVO TIENE UN PARCHE TEMPORAL ACTIVO: "CAMPAÑA ERROR DEL SISTEMA".
+
+   QUÉ ES
+   Es una activación de marketing, hecha a propósito y autorizada por el dueño
+   del negocio. Durante unos 3 días la tienda muestra a TODOS (clientes,
+   trabajadores y administrador) una pantalla falsa de "ERROR DEL SISTEMA"
+   (fondo negro, letras rojas, sin botones ni campos de correo/contraseña).
+   NO es un bug ni una falla real: no intentes "arreglarlo" ni lo reportes como
+   error. Debajo del parche, la tienda, el login, el registro, el panel
+   administrativo y la base de datos están COMPLETOS e INTACTOS.
+
+   DÓNDE ESTÁ (solo 3 puntos, todos buscables con "CAMPAIGN_ERROR_ACTIVE"
+   o "PARCHE")
+     1. Bloque "PARCHE TEMPORAL — CAMPAÑA ERROR DEL SISTEMA" (justo antes de
+        "MODELOS DE DATOS"): contiene la constante CAMPAIGN_ERROR_ACTIVE,
+        CAMPAIGN_LOG_LINES y el componente SystemErrorScreen.
+     2. En el return de CustomerHub (render), la rama
+        "CAMPAIGN_ERROR_ACTIVE ? <SystemErrorScreen /> : sitePaused ? ..."
+        (marcada con el comentario "PARCHE CAMPAÑA").
+     3. Esta nota de encabezado.
+   Nada más del archivo fue modificado por el parche.
+
+   SI EL USUARIO PIDE "QUITAR EL PARCHE" / "REANUDAR LA PLATAFORMA" /
+   "DESACTIVAR EL ERROR"
+   Antes de hacerlo, confirma con el usuario que quiere reanudar la operación
+   normal de la tienda. Luego, elige UNA de estas dos opciones:
+
+     OPCIÓN A — Desactivar (rápida, reversible, la recomendada):
+       Cambia  const CAMPAIGN_ERROR_ACTIVE = true;  por  = false;
+       La tienda vuelve a funcionar exactamente como antes. El código del
+       parche queda dormido en el archivo por si se quiere reactivar.
+
+     OPCIÓN B — Eliminar el parche por completo (limpieza definitiva):
+       1. Borra el bloque del punto 1 (desde "PARCHE TEMPORAL" hasta el cierre
+          de la función SystemErrorScreen).
+       2. En el render, deja la condición original:
+            {sitePaused ? ( <PausedScreen /> ) : !ageVerified ? ( ... )
+          es decir, elimina la rama
+            CAMPAIGN_ERROR_ACTIVE ... ? ( <SystemErrorScreen /> ) :
+          y deja "sitePaused ? (" como primera condición.
+       3. Borra esta nota de encabezado.
+       4. Verifica que el archivo compile (por ejemplo con esbuild) y que no
+          queden referencias a CAMPAIGN_ERROR_ACTIVE, CAMPAIGN_LOG_LINES ni
+          SystemErrorScreen.
+
+   QUÉ NO HACER
+     - No borres ni reescribas el resto de la app: el parche nunca la reemplazó.
+     - No toques useSitePaused / PausedScreen: son el interruptor de pausa
+       original (tabla site_status en Supabase) y son independientes del parche.
+     - No quites el parche por iniciativa propia: solo cuando el dueño lo pida.
+
+   Al terminar, entrega el archivo actualizado y dile al usuario qué opción
+   aplicaste (A o B) para que lo suba a su repositorio.
+████████████████████████████████████████████████████████████████████████████ */
+
 import React, { useState, useMemo, useEffect, useRef } from "react";
 import * as XLSX from "xlsx";
 import {
@@ -101,6 +160,131 @@ function PausedScreen() {
   );
 }
 
+
+/* ----------------------------------------------------------------------------
+   PARCHE TEMPORAL — CAMPAÑA "ERROR DEL SISTEMA"
+   Es una puerta cerrada: mientras CAMPAIGN_ERROR_ACTIVE sea true, TODA la app
+   (tienda, login de clientes, puerta del panel admin y panel admin, incluido
+   el enlace ?staff=1) se reemplaza por una pantalla negra con letras rojas que
+   no tiene botones, enlaces ni campos de correo/contraseña.
+   Nada del código original fue modificado ni borrado: la tienda sigue intacta
+   detrás de la puerta. Para DESACTIVAR el parche basta con cambiar la
+   constante a false (o borrar este bloque y la línea marcada en el render).
+---------------------------------------------------------------------------- */
+const CAMPAIGN_ERROR_ACTIVE = true;
+
+const CAMPAIGN_LOG_LINES = [
+  "> Conectando con el servidor principal...",
+  "> ERROR: tiempo de espera agotado (timeout)",
+  "> Reintentando conexión [1/3]...",
+  "> ERROR: acceso a la base de datos denegado",
+  "> Reintentando conexión [2/3]...",
+  "> ERROR: integridad de datos no verificable",
+  "> Reintentando conexión [3/3]...",
+  "> FALLO CRÍTICO: no se pudo restablecer el servicio",
+  "> Sesiones suspendidas. Autenticación deshabilitada.",
+];
+
+function SystemErrorScreen() {
+  const [shown, setShown] = useState(1);
+  const [flicker, setFlicker] = useState(false);
+  const code = useMemo(
+    () => "0x" + Math.floor(Math.random() * 0xffffff).toString(16).toUpperCase().padStart(6, "0"),
+    []
+  );
+
+  // Título de la pestaña (se restaura si el parche se quita)
+  useEffect(() => {
+    const prevTitle = document.title;
+    document.title = "ERROR DEL SISTEMA";
+    return () => { document.title = prevTitle; };
+  }, []);
+
+  // El "log" avanza línea por línea y vuelve a empezar, como si reintentara
+  useEffect(() => {
+    const t = window.setInterval(() => {
+      setShown((n) => (n >= CAMPAIGN_LOG_LINES.length + 3 ? 1 : n + 1));
+    }, 1100);
+    return () => window.clearInterval(t);
+  }, []);
+
+  // Parpadeos aleatorios de pantalla
+  useEffect(() => {
+    let timer;
+    function schedule() {
+      timer = window.setTimeout(() => {
+        setFlicker(true);
+        window.setTimeout(() => setFlicker(false), 120);
+        schedule();
+      }, 2500 + Math.random() * 5500);
+    }
+    schedule();
+    return () => window.clearTimeout(timer);
+  }, []);
+
+  return (
+    <div
+      role="alert"
+      style={{
+        position: "fixed", inset: 0, zIndex: 2147483647,
+        background: "#000", color: "#ff1a1a",
+        fontFamily: "'Courier New', ui-monospace, Menlo, monospace",
+        display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center",
+        padding: 24, textAlign: "center", overflow: "hidden",
+        opacity: flicker ? 0.55 : 1, userSelect: "none",
+      }}
+    >
+      <style>{`
+        @keyframes sysErrBlink { 0%,49% { opacity: 1 } 50%,100% { opacity: 0 } }
+        @keyframes sysErrGlitch {
+          0%,92%,100% { transform: translate(0,0); text-shadow: 0 0 14px rgba(255,26,26,.7); }
+          93% { transform: translate(-4px,1px); text-shadow: 3px 0 #0ff, -3px 0 #f0f; }
+          95% { transform: translate(5px,-1px); text-shadow: -3px 0 #0ff, 3px 0 #f0f; }
+          97% { transform: translate(-2px,0); }
+        }
+        @keyframes sysErrScan { from { transform: translateY(-100%) } to { transform: translateY(100vh) } }
+      `}</style>
+
+      {/* líneas de escaneo */}
+      <div style={{
+        position: "absolute", inset: 0, pointerEvents: "none",
+        background: "repeating-linear-gradient(0deg, rgba(255,0,0,0.06) 0px, rgba(255,0,0,0.06) 1px, transparent 1px, transparent 3px)",
+      }} />
+      <div style={{
+        position: "absolute", left: 0, right: 0, top: 0, height: 90, pointerEvents: "none",
+        background: "linear-gradient(180deg, transparent, rgba(255,26,26,0.10), transparent)",
+        animation: "sysErrScan 5s linear infinite",
+      }} />
+
+      <div style={{ fontSize: 64, lineHeight: 1, marginBottom: 14 }}>⚠</div>
+      <h1 style={{
+        margin: 0, fontSize: "clamp(28px, 8vw, 56px)", letterSpacing: 3, fontWeight: 700,
+        animation: "sysErrGlitch 4s infinite",
+      }}>
+        ERROR DEL SISTEMA
+      </h1>
+      <div style={{ marginTop: 10, fontSize: 14, letterSpacing: 2, opacity: 0.85 }}>
+        FALLO CRÍTICO · CÓDIGO {code}
+      </div>
+
+      <div style={{
+        marginTop: 28, width: "100%", maxWidth: 440, textAlign: "left",
+        fontSize: 13, lineHeight: 1.7, minHeight: 190,
+        border: "1px solid rgba(255,26,26,0.45)", padding: "14px 16px",
+        boxShadow: "0 0 24px rgba(255,26,26,0.18) inset",
+      }}>
+        {CAMPAIGN_LOG_LINES.slice(0, Math.min(shown, CAMPAIGN_LOG_LINES.length)).map((l, i) => (
+          <div key={i}>{l}</div>
+        ))}
+        <span style={{ animation: "sysErrBlink 1s steps(1) infinite" }}>█</span>
+      </div>
+
+      <div style={{ marginTop: 22, fontSize: 12, opacity: 0.7, maxWidth: 380 }}>
+        El servicio no está disponible. No es posible iniciar sesión ni acceder al sistema.
+      </div>
+    </div>
+  );
+}
 
 /* ============================================================================
    MODELOS DE DATOS (forma prevista para una futura API/backend)
@@ -2724,7 +2908,9 @@ export default function CustomerHub() {
     <div className="ch-root">
       <GlobalStyle />
 
-      {sitePaused ? (
+      {CAMPAIGN_ERROR_ACTIVE /* PARCHE CAMPAÑA: quitar esta línea o poner la constante en false */ ? (
+        <SystemErrorScreen />
+      ) : sitePaused ? (
         <PausedScreen />
       ) : !ageVerified ? (
         <AgeGate denied={ageDenied} onConfirm={confirmAge} />

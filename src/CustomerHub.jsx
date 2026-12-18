@@ -4376,12 +4376,29 @@ function PromotionsView({ onGoToModel }) {
 }
 
 function CatalogView({ activeModelId, onChangeModel, cart, onChangeQty, stockLevels }) {
-  const model = MODELS.find((m) => m.id === activeModelId) || MODELS[0];
-  const products = PRODUCTS_BY_MODEL[model.id];
+  // Público: solo se muestran modelos activos con al menos un sabor en stock,
+  // y dentro de cada modelo solo los sabores con stock. Lo que está en 0 no se
+  // ve; cuando se le ponga stock desde el panel de admin reaparece solo.
+  const visibleModels = MODELS.filter(
+    (m) => m.available !== false && (PRODUCTS_BY_MODEL[m.id] || []).some((p) => isAvailable(p, stockLevels))
+  );
+  const model = visibleModels.find((m) => m.id === activeModelId) || visibleModels[0];
+  const products = model ? (PRODUCTS_BY_MODEL[model.id] || []).filter((p) => isAvailable(p, stockLevels)) : [];
   const modelTabsRef = useRef(null);
   const scrollModelTabs = (dir) => {
     modelTabsRef.current?.scrollBy({ left: dir * 220, behavior: "smooth" });
   };
+
+  if (!model) {
+    return (
+      <div style={{ paddingTop: 20 }}>
+        <h1 className="ch-serif" style={{ fontSize: 24 }}>Catálogo</h1>
+        <p style={{ color: "var(--text-dim)", fontSize: 13.5, marginTop: 4 }}>
+          Por ahora no hay productos disponibles. Vuelve pronto, estamos reabasteciendo.
+        </p>
+      </div>
+    );
+  }
 
   return (
     <div style={{ paddingTop: 20 }}>
@@ -4398,7 +4415,7 @@ function CatalogView({ activeModelId, onChangeModel, cart, onChangeQty, stockLev
           <ChevronLeft size={16} />
         </button>
         <div className="ch-model-tabs" ref={modelTabsRef}>
-          {MODELS.map((m) => {
+          {visibleModels.map((m) => {
             const qtyInModel = PRODUCTS_BY_MODEL[m.id].reduce((s, p) => s + (cart[p.id] || 0), 0);
             return (
               <button

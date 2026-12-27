@@ -845,6 +845,76 @@ function remainingStock(product, stockLevels) {
   return stockLevels ? (stockLevels[product.id] ?? 0) : product.stock;
 }
 
+/* ----------------------------------------------------------------------------
+   UPSELLS (ventana "¿Te gustaría agregar…?" antes de pagar)
+   Un upsell es un modelo normal de la tabla `modelos` marcado con es_upsell:
+   usa el mismo precio, stock, pedidos y reportes que cualquier producto. Lo
+   único que cambia es dónde se ve: NO sale en el catálogo, en promociones ni
+   en "Lo más vendido"; solo en la ventana que aparece al continuar el pedido.
+     modelos.es_upsell            -> es upsell (fuera del catálogo)
+     modelos.upsell_activo        -> habilitado / deshabilitado desde el panel
+     modelos.upsell_descripcion   -> descripción que ve el cliente
+     sabores.upsell_descripcion   -> descripción propia de cada opción (opcional)
+   Se guarda una copia en el navegador para que, al abrir la página, un upsell
+   no se asome en el catálogo mientras responde Supabase.
+---------------------------------------------------------------------------- */
+const UPSELL_POPUP_TITLE = "¿Te gustaría agregar a tu carrito nuestros nuevos productos?";
+const UPSELL_CACHE_KEY = "king_upsells_v1";
+let UPSELL_META = { models: {}, flavors: {} };
+try {
+  const cached = JSON.parse(window.localStorage.getItem(UPSELL_CACHE_KEY) || "null");
+  if (cached && cached.models && cached.flavors) UPSELL_META = cached;
+} catch (e) { /* sin copia guardada */ }
+function setUpsellMeta(next) {
+  UPSELL_META = next;
+  try { window.localStorage.setItem(UPSELL_CACHE_KEY, JSON.stringify(next)); } catch (e) { /* ok */ }
+}
+function modelDbId(model) {
+  return String(model.dbId ?? String(model.id).replace(/^m_/, ""));
+}
+function upsellOf(model) {
+  return (model && UPSELL_META.models[modelDbId(model)]) || null;
+}
+function isUpsellModel(model) {
+  return !!upsellOf(model);
+}
+async function fetchUpsellMeta() {
+  try {
+    const [m, f] = await Promise.all([
+      supabase.from("modelos").select("id, upsell_activo, upsell_descripcion").eq("es_upsell", true),
+      supabase.from("sabores").select("id, upsell_descripcion").not("upsell_descripcion", "is", null),
+    ]);
+    const error = m.error || f.error;
+    if (error) { console.warn("fetchUpsellMeta:", error.message); return { ok: false, error: error.message }; }
+    const next = { models: {}, flavors: {} };
+    for (const r of m.data || []) next.models[String(r.id)] = { active: r.upsell_activo !== false, description: r.upsell_descripcion || "" };
+    for (const r of f.data || []) next.flavors[String(r.id)] = r.upsell_descripcion;
+    setUpsellMeta(next);
+    return { ok: true };
+  } catch (e) {
+    console.warn("fetchUpsellMeta:", e);
+    return { ok: false, error: String(e?.message || e) };
+  }
+}
+// Lo que se ofrece en la ventana: una tarjeta por opción con stock que todavía
+// se pueda agregar (descontando lo que ya lleva en el carrito).
+function computeUpsellOptions(stockLevels, cart) {
+  return MODELS.filter((m) => upsellOf(m)?.active).flatMap((model) => {
+    const all = PRODUCTS_BY_MODEL[model.id] || [];
+    return all
+      .filter((p) => isAvailable(p, stockLevels))
+      .map((product) => ({
+        product,
+        model,
+        title: all.length > 1 ? product.name : model.name,
+        eyebrow: all.length > 1 ? model.name : "",
+        description: (product.dbId != null && UPSELL_META.flavors[String(product.dbId)]) || upsellOf(model).description,
+        max: remainingStock(product, stockLevels) - (cart[product.id] || 0),
+      }))
+      .filter((o) => o.max > 0);
+  });
+}
+
 const PROMOTIONS = [
   // Desactivada: el 2x de puntos todavía no tiene lógica real detrás (no se
   // aplica al calcular puntos), así que se apaga aquí en vez de borrarla —
@@ -943,6 +1013,7 @@ function computeReferralStats(customers, orders, referrerId, invitedCount, dbFri
 ---------------------------------------------------------------------------- */
 function computeMerchandisingPicks(stockLevels, limit = 6) {
   return PRODUCTS
+    .filter((p) => !isUpsellModel(MODELS.find((m) => m.id === p.modelId))) // los upsells solo salen en su ventana
     .map((p) => ({ product: p, remaining: stockLevels?.[p.id] ?? p.stock }))
     .filter((r) => r.remaining > 0)
     .sort((a, b) => b.remaining - a.remaining)
@@ -1047,7 +1118,7 @@ function buildCartMessage(cartList, pricing, checkout) {
     const parts = [];
     if (mb.bundles > 0) parts.push(`${mb.bundles} promo 2x${formatMoney(mb.model.priceDuo)}`);
     if (mb.remainder > 0) parts.push(`${mb.remainder} individual`);
-    return `${mb.model.name} (${mb.model.subtitle}):\n${lines.join("\n")}\n  Subtotal: ${formatMoney(mb.total)}${parts.length ? " (" + parts.join(" + ") + ")" : ""}`;
+    return `${mb.model.name}${mb.model.subtitle ? ` (${mb.model.subtitle})` : ""}:\n${lines.join("\n")}\n  Subtotal: ${formatMoney(mb.total)}${parts.length ? " (" + parts.join(" + ") + ")" : ""}`;
   });
   let message = `Hola, quiero hacer este pedido:\n\n${blocks.join("\n\n")}\n\nSubtotal: ${formatMoney(pricing.total)}`;
   const envio = checkout && typeof checkout.shippingCost === "number" ? checkout.shippingCost : null;
@@ -1215,7 +1286,7 @@ function productCellText(order) {
     if (!g) {
       const model = MODELS.find((m) => m.id === mid);
       const label = MODEL_SHORT_NAME[modelShortKey(model, mid)]
-        || (model ? `${model.name} ${model.subtitle}`.toUpperCase() : String(it.name || "").toUpperCase());
+        || (model ? `${model.name} ${model.subtitle || ""}`.trim().toUpperCase() : String(it.name || "").toUpperCase());
       g = { key, label, qty: 0 };
       groups.push(g);
     }
@@ -1268,13 +1339,13 @@ function orderLines(order) {
     const unitCost = modelCost(mid);
     const invest = unitCost === null ? null : unitCost * it.qty;
     return {
-      product: model ? `${model.name} ${model.subtitle} — ${it.name}` : it.name,
+      product: model ? `${`${model.name} ${model.subtitle || ""}`.trim()} — ${it.name}` : it.name,
       qty: it.qty,
       charged,
       invest,
       profit: invest === null ? null : charged - invest,
       modelId: mid,
-      modelName: model ? `${model.name} ${model.subtitle}` : "Otro",
+      modelName: model ? `${model.name} ${model.subtitle || ""}`.trim() : "Otro",
     };
   });
 }
@@ -1575,6 +1646,18 @@ export default function CustomerHub() {
   // actualizados.
   const [catalogVersion, setCatalogVersion] = useState(0);
   const bumpCatalog = () => setCatalogVersion((v) => v + 1);
+
+  // Upsells: se leen al abrir la página y otra vez al entrar al carrito, para
+  // respetar lo último que se habilitó o deshabilitó en el panel.
+  const [upsellError, setUpsellError] = useState(null);
+  const [upsellOpen, setUpsellOpen] = useState(false);
+  const upsellSeenRef = useRef(false); // ya se mostró en ESTA compra
+  async function refreshUpsells() {
+    const r = await fetchUpsellMeta();
+    setUpsellError(r.ok ? null : r.error);
+    if (r.ok) bumpCatalog();
+    return r;
+  }
 
   // Código de referido con el que llegó la visita (de la URL o de una visita
   // anterior guardada). Se "gasta" al registrarse: ahí se convierte en el
@@ -2016,6 +2099,26 @@ export default function CustomerHub() {
   );
   const cartCount = cartList.reduce((s, i) => s + i.qty, 0);
   const cartPricing = useMemo(() => computeCartPricing(cartList), [cartList]);
+
+  useEffect(() => {
+    if (view === "landing" || view === "cart" || view === "admin") refreshUpsells();
+  }, [view]);
+  // Carrito vacío = compra terminada (o empezada de cero): la siguiente compra
+  // vuelve a ofrecer los upsells, sin importar lo que eligió antes.
+  useEffect(() => { if (cartCount === 0) upsellSeenRef.current = false; }, [cartCount]);
+
+  function startCheckout() {
+    if (!upsellSeenRef.current && computeUpsellOptions(stockLevels, cart).length > 0) { setUpsellOpen(true); return; }
+    requireAuth("checkout");
+  }
+  function finishUpsell(selection) {
+    const chosen = Object.entries(selection || {}).filter(([, qty]) => qty > 0);
+    for (const [productId, qty] of chosen) changeCartQty(productId, qty);
+    upsellSeenRef.current = true;
+    setUpsellOpen(false);
+    if (chosen.length > 0) showToast("Agregado a tu pedido");
+    requireAuth("checkout");
+  }
 
   function confirmCartOrder(checkout) {
     if (cartList.length === 0) return;
@@ -2648,6 +2751,164 @@ export default function CustomerHub() {
     return { ok: true, offline: product.dbId == null };
   }
 
+  /* --------------------------------------------------------------------
+     EDITOR DE UPSELLS
+     Primero se guarda en Supabase y solo si funciona se refleja en pantalla.
+     A diferencia del editor de productos, aquí nunca se guarda "solo en esta
+     sesión": un upsell que no llegó a la base no lo vería ningún cliente.
+  -------------------------------------------------------------------- */
+  const upsellSaveError = (error) => {
+    const msg = error?.message || String(error || "");
+    return /es_upsell|upsell_/.test(msg)
+      ? "Falta correr el archivo upsells.sql en Supabase."
+      : "No se pudo guardar en Supabase" + (msg ? ": " + msg : ".");
+  };
+  async function writeRow(table, id, changes) {
+    try {
+      const { data, error } = await supabase.from(table).update(changes).eq("id", id).select("id");
+      if (error) return { ok: false, error: upsellSaveError(error) };
+      if (!data || data.length === 0) return { ok: false, error: "No se guardó. Puede que tu sesión de administrador haya caducado: sal del panel y vuelve a entrar." };
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: "Sin conexión con Supabase. Intenta de nuevo." };
+    }
+  }
+  function patchUpsellMeta(model, entry) {
+    const models = { ...UPSELL_META.models };
+    if (entry) models[modelDbId(model)] = entry; else delete models[modelDbId(model)];
+    setUpsellMeta({ ...UPSELL_META, models });
+    bumpCatalog();
+  }
+
+  // Convierte un producto del catálogo en upsell, o lo regresa al catálogo.
+  async function setModelAsUpsell(modelId, on) {
+    const model = MODELS.find((m) => m.id === modelId);
+    if (!model) return { ok: false, error: "Producto no encontrado." };
+    const r = await writeRow("modelos", modelDbId(model), on ? { es_upsell: true, upsell_activo: true } : { es_upsell: false });
+    if (!r.ok) return r;
+    patchUpsellMeta(model, on ? { active: true, description: "" } : null);
+    if (on) await refreshUpsells(); // recupera la descripción si ya tenía una
+    return { ok: true };
+  }
+
+  async function updateUpsell(modelId, changes) {
+    const model = MODELS.find((m) => m.id === modelId);
+    const meta = upsellOf(model);
+    if (!model || !meta) return { ok: false, error: "Upsell no encontrado." };
+    const db = {};
+    if (changes.active != null) db.upsell_activo = changes.active;
+    if (changes.description != null) db.upsell_descripcion = changes.description.trim();
+    if (changes.name != null) {
+      db.name = changes.name.trim();
+      if (!db.name) return { ok: false, error: "El título no puede quedar vacío." };
+    }
+    if (changes.priceSingle != null) {
+      const prices = cleanUpsellPrices(changes.priceSingle, changes.priceDuo);
+      if (prices.error) return { ok: false, error: prices.error };
+      db.price_single = prices.single;
+      db.price_duo = prices.duo;
+    }
+    const r = await writeRow("modelos", modelDbId(model), db);
+    if (!r.ok) return r;
+
+    const oldName = model.name;
+    const own = PRODUCTS_BY_MODEL[model.id] || [];
+    if (db.name != null) model.name = db.name;
+    if (db.price_single != null) {
+      model.priceSingle = db.price_single;
+      model.priceDuo = db.price_duo;
+      own.forEach((p) => { p.price = db.price_single; });
+    }
+    patchUpsellMeta(model, {
+      active: changes.active != null ? changes.active : meta.active,
+      description: db.upsell_descripcion != null ? db.upsell_descripcion : meta.description,
+    });
+    // Con una sola opción, su nombre es el mismo título: se renombran juntos
+    // para que el carrito y el mensaje de WhatsApp digan lo mismo.
+    if (db.name != null && db.name !== oldName && own.length === 1 && own[0].name === oldName) {
+      return updateUpsellOption(own[0].id, { name: db.name });
+    }
+    return { ok: true };
+  }
+
+  async function updateUpsellOption(productId, { name, description }) {
+    const product = PRODUCTS.find((p) => p.id === productId);
+    if (!product || product.dbId == null) return { ok: false, error: "Esta opción no existe en Supabase." };
+    const db = {};
+    if (name != null) {
+      db.name = name.trim();
+      if (!db.name) return { ok: false, error: "El nombre no puede quedar vacío." };
+    }
+    if (description != null) db.upsell_descripcion = description.trim() || null;
+    const r = await writeRow("sabores", product.dbId, db);
+    if (!r.ok) return r;
+    if (db.name != null) {
+      const flavor = MODELS.find((m) => m.id === product.modelId)?.flavors.find((f) => f.dbId === product.dbId);
+      if (flavor) flavor.name = db.name;
+      product.name = db.name;
+    }
+    if (description != null) {
+      const flavors = { ...UPSELL_META.flavors };
+      if (db.upsell_descripcion) flavors[String(product.dbId)] = db.upsell_descripcion; else delete flavors[String(product.dbId)];
+      setUpsellMeta({ ...UPSELL_META, flavors });
+    }
+    bumpCatalog();
+    return { ok: true };
+  }
+
+  async function createUpsell({ name, description, priceSingle, priceDuo, stock }) {
+    const cleanName = (name || "").trim();
+    if (!cleanName) return { ok: false, error: "Ponle un título al upsell." };
+    const prices = cleanUpsellPrices(priceSingle, priceDuo);
+    if (prices.error) return { ok: false, error: prices.error };
+    const cleanDesc = (description || "").trim();
+    const cleanStock = Math.max(0, Math.round(Number(stock) || 0));
+
+    let modelRow, flavorRow;
+    try {
+      const m = await supabase.from("modelos").insert({
+        name: cleanName, subtitle: "", price_single: prices.single, price_duo: prices.duo,
+        active: true, sort_order: MODELS.length,
+        es_upsell: true, upsell_activo: true, upsell_descripcion: cleanDesc,
+      }).select("id").single();
+      if (m.error) return { ok: false, error: upsellSaveError(m.error) };
+      modelRow = m.data;
+      const f = await supabase.from("sabores").insert({ model_id: modelRow.id, name: cleanName, stock: cleanStock }).select("id").single();
+      if (f.error) {
+        await supabase.from("modelos").delete().eq("id", modelRow.id); // no dejar un upsell a medias
+        return { ok: false, error: upsellSaveError(f.error) };
+      }
+      flavorRow = f.data;
+    } catch (err) {
+      return { ok: false, error: "Sin conexión con Supabase. Actualiza la página para ver si alcanzó a guardarse." };
+    }
+
+    const model = {
+      id: `m_${modelRow.id}`, dbId: modelRow.id, name: cleanName, subtitle: "", icon: "🎁",
+      priceSingle: prices.single, priceDuo: prices.duo, specs: [],
+      flavors: [{ name: cleanName, stock: cleanStock, dbId: flavorRow.id, productId: `f_${flavorRow.id}` }],
+    };
+    const product = {
+      id: `f_${flavorRow.id}`, dbId: flavorRow.id, modelId: model.id, name: cleanName, description: cleanName,
+      price: prices.single, stock: cleanStock, available: cleanStock > 0, image: "vape",
+    };
+    MODELS.push(model);
+    PRODUCTS.push(product);
+    PRODUCTS_BY_MODEL[model.id] = [product];
+    INITIAL_STOCK[product.id] = cleanStock;
+    setStockLevels((s) => ({ ...s, [product.id]: cleanStock }));
+    patchUpsellMeta(model, { active: true, description: cleanDesc });
+    return { ok: true };
+  }
+
+  // Borra el producto por completo (igual que "Eliminar modelo").
+  async function deleteUpsell(modelId) {
+    const model = MODELS.find((m) => m.id === modelId);
+    const r = await deleteModel(modelId);
+    if (r.ok && model) patchUpsellMeta(model, null);
+    return r;
+  }
+
   // Cancela un pedido pendiente. Primero se guarda en Supabase y SOLO si eso
   // funciona se refleja en pantalla — así nunca se ve "Cancelado" algo que
   // en la base sigue pendiente (y reaparece al actualizar).
@@ -2703,7 +2964,7 @@ export default function CustomerHub() {
   const myOrders = currentUser ? (orders[currentUser.id] || []) : [];
   const myRedemptions = currentUser ? (redemptions[currentUser.id] || []) : [];
   const myWallet = useMemo(() => creditWallet(myRedemptions), [myRedemptions]);
-  const merchandisingPicks = useMemo(() => computeMerchandisingPicks(stockLevels), [stockLevels]);
+  const merchandisingPicks = useMemo(() => computeMerchandisingPicks(stockLevels), [stockLevels, catalogVersion]);
   const myReferralStats = useMemo(
     () => currentUser ? computeReferralStats(customers, orders, currentUser.id, referrals[currentUser.id]?.invited, referralFriends[currentUser.id]) : null,
     [currentUser, customers, orders, referrals, referralFriends]
@@ -2833,7 +3094,7 @@ export default function CustomerHub() {
             pricing={cartPricing}
             onChangeQty={changeCartQty}
             onBack={() => navigate("catalog")}
-            onGoToCheckout={() => requireAuth("checkout")}
+            onGoToCheckout={startCheckout}
           />
         )}
         {view === "checkout" && (
@@ -2907,6 +3168,12 @@ export default function CustomerHub() {
               onDeleteModel={deleteModel}
               onAddFlavor={addFlavor}
               onDeleteFlavor={deleteFlavor}
+              upsellError={upsellError}
+              onSetModelAsUpsell={setModelAsUpsell}
+              onCreateUpsell={createUpsell}
+              onUpdateUpsell={updateUpsell}
+              onUpdateUpsellOption={updateUpsellOption}
+              onDeleteUpsell={deleteUpsell}
               onExit={revokeAdminAccess}
               onRefreshOrders={() => refreshOrdersFromSupabase()}
               soundOn={adminSoundOn}
@@ -2948,6 +3215,16 @@ export default function CustomerHub() {
           onConfirm={confirmRedeem}
           onClose={() => { setRedeemModal(null); navigate("rewards"); }}
           onGoMyRewards={() => { setRedeemModal(null); navigate("myRewards"); }}
+        />
+      )}
+
+      {upsellOpen && view === "cart" && (
+        <UpsellModal
+          options={computeUpsellOptions(stockLevels, cart)}
+          cartList={cartList}
+          onClose={() => setUpsellOpen(false)}
+          onSkip={() => finishUpsell(null)}
+          onConfirm={finishUpsell}
         />
       )}
 
@@ -4329,7 +4606,7 @@ function CartBar({ count, total, onView }) {
 function PromoByModelList({ onGoToModel }) {
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-      {MODELS.filter((m) => m.available !== false).map((m) => (
+      {MODELS.filter((m) => m.available !== false && !isUpsellModel(m)).map((m) => (
         <button key={m.id} className="ch-promo-model-card" onClick={() => onGoToModel(m.id)}>
           <div style={{ flex: 1, minWidth: 0 }}>
             <div style={{ fontSize: 14, fontWeight: 600 }}>{m.name}</div>
@@ -4380,7 +4657,7 @@ function CatalogView({ activeModelId, onChangeModel, cart, onChangeQty, stockLev
   // y dentro de cada modelo solo los sabores con stock. Lo que está en 0 no se
   // ve; cuando se le ponga stock desde el panel de admin reaparece solo.
   const visibleModels = MODELS.filter(
-    (m) => m.available !== false && (PRODUCTS_BY_MODEL[m.id] || []).some((p) => isAvailable(p, stockLevels))
+    (m) => m.available !== false && !isUpsellModel(m) && (PRODUCTS_BY_MODEL[m.id] || []).some((p) => isAvailable(p, stockLevels))
   );
   const model = visibleModels.find((m) => m.id === activeModelId) || visibleModels[0];
   const products = model ? (PRODUCTS_BY_MODEL[model.id] || []).filter((p) => isAvailable(p, stockLevels)) : [];
@@ -4590,7 +4867,7 @@ function CartView({ cartList, pricing, onChangeQty, onBack, onGoToCheckout }) {
         <div key={mb.modelId} style={{ marginTop: 20 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 7, marginBottom: 10 }}>
             <span className="ch-serif" style={{ fontSize: 15 }}>{mb.model.name}</span>
-            <span style={{ fontSize: 11, color: "var(--text-faint)" }}>· {mb.model.subtitle}</span>
+            {mb.model.subtitle && <span style={{ fontSize: 11, color: "var(--text-faint)" }}>· {mb.model.subtitle}</span>}
           </div>
 
           <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
@@ -4631,6 +4908,103 @@ function CartView({ cartList, pricing, onChangeQty, onBack, onGoToCheckout }) {
       >
         Continuar con el pedido <ChevronRight size={16} />
       </button>
+    </div>
+  );
+}
+
+/* ----------------------------------------------------------------------------
+   VENTANA DE UPSELLS
+   Aparece al tocar "Continuar con el pedido". Tocar una tarjeta la selecciona;
+   ya seleccionada se puede subir la cantidad. Cerrar (X o fuera de la ventana)
+   regresa al carrito; "No, gracias" sigue al pago sin agregar nada.
+---------------------------------------------------------------------------- */
+function UpsellModal({ options, cartList, onClose, onSkip, onConfirm }) {
+  const [selection, setSelection] = useState({}); // { productId: qty }
+  useEffect(() => {
+    const onEsc = (e) => { if (e.key === "Escape") onClose(); };
+    window.addEventListener("keydown", onEsc);
+    return () => window.removeEventListener("keydown", onEsc);
+  }, [onClose]);
+
+  const setQty = (o, qty) => setSelection((s) => ({ ...s, [o.product.id]: Math.max(0, Math.min(o.max, qty)) }));
+  // Lo que de verdad sube el pedido, con la promo de 2 piezas ya aplicada.
+  const merged = cartList.map((i) => ({ ...i }));
+  for (const o of options) {
+    const qty = selection[o.product.id] || 0;
+    if (qty === 0) continue;
+    const existing = merged.find((i) => i.product.id === o.product.id);
+    if (existing) existing.qty += qty; else merged.push({ product: o.product, qty });
+  }
+  const extra = computeCartPricing(merged).total - computeCartPricing(cartList).total;
+  const count = options.reduce((n, o) => n + (selection[o.product.id] || 0), 0);
+
+  return (
+    <div className="ch-modal-backdrop" onClick={onClose}>
+      <div
+        className="ch-modal" role="dialog" aria-modal="true" aria-labelledby="ch-upsell-title"
+        onClick={(e) => e.stopPropagation()}
+        style={{ maxHeight: "88vh", display: "flex", flexDirection: "column" }}
+      >
+        <div style={{ display: "flex", gap: 12, alignItems: "flex-start" }}>
+          <h2 id="ch-upsell-title" className="ch-serif" style={{ fontSize: 20, lineHeight: 1.25, margin: 0, flex: 1 }}>{UPSELL_POPUP_TITLE}</h2>
+          <button type="button" aria-label="Cerrar" onClick={onClose} style={{ background: "none", border: "none", padding: 6, margin: -6, cursor: "pointer", color: "var(--text-dim)" }}>
+            <X size={20} />
+          </button>
+        </div>
+        <p style={{ color: "var(--text-dim)", fontSize: 13, margin: "6px 0 14px" }}>Toca lo que quieras sumar a tu pedido.</p>
+
+        <div style={{ overflowY: "auto", flex: "1 1 auto", minHeight: 0, display: "flex", flexDirection: "column", gap: 10 }}>
+          {options.map((o) => {
+            const qty = selection[o.product.id] || 0;
+            const selected = qty > 0;
+            const hasPromo = o.model.priceDuo > 0 && o.model.priceDuo < o.model.priceSingle * 2;
+            return (
+              <div
+                key={o.product.id}
+                className={"ch-pay-option" + (selected ? " ch-pay-option-active" : "")}
+                style={{ flexDirection: "column", alignItems: "stretch", gap: 10, marginBottom: 0, flexShrink: 0, cursor: "default" }}
+              >
+                <button
+                  type="button" role="checkbox" aria-checked={selected}
+                  onClick={() => setQty(o, selected ? 0 : 1)}
+                  style={{ display: "flex", gap: 12, alignItems: "flex-start", width: "100%", background: "none", border: "none", padding: 0, textAlign: "left", cursor: "pointer", fontFamily: "inherit", color: "inherit" }}
+                >
+                  {o.model.referenceImage ? (
+                    <img src={o.model.referenceImage} alt="" style={{ width: 64, height: 64, objectFit: "contain", borderRadius: 10, background: "var(--surface-2)", flexShrink: 0 }} />
+                  ) : (
+                    <span className="ch-pay-option-icon"><Gift size={18} /></span>
+                  )}
+                  <span style={{ flex: 1, minWidth: 0 }}>
+                    {o.eyebrow && <span style={{ display: "block", fontSize: 11, color: "var(--text-dim)" }}>{o.eyebrow}</span>}
+                    <span style={{ display: "block", fontSize: 14.5, fontWeight: 600 }}>{o.title}</span>
+                    {o.description && <span style={{ display: "block", fontSize: 12.5, color: "var(--text-dim)", lineHeight: 1.45, marginTop: 3, whiteSpace: "pre-line" }}>{o.description}</span>}
+                    <span style={{ display: "block", marginTop: 6 }}>
+                      <span className="ch-serif" style={{ fontSize: 17, color: "var(--gold)" }}>{formatMoney(o.model.priceSingle)}</span>
+                      {hasPromo && <span style={{ fontSize: 12, color: "var(--text-dim)" }}> · 2 por {formatMoney(o.model.priceDuo)}</span>}
+                    </span>
+                  </span>
+                  <span style={{ width: 22, height: 22, borderRadius: 7, flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "center", border: "1.5px solid " + (selected ? "var(--gold)" : "var(--text-faint)"), background: selected ? "var(--gold)" : "transparent", color: "#14150F" }}>
+                    {selected && <Check size={15} strokeWidth={3} />}
+                  </span>
+                </button>
+                {selected && (
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", borderTop: "1px solid var(--border)", paddingTop: 10 }}>
+                    <span style={{ fontSize: 12.5, color: "var(--text-dim)" }}>{qty >= o.max ? "Es todo lo que queda" : "Cantidad"}</span>
+                    <QuantityStepper qty={qty} onDecrement={() => setQty(o, qty - 1)} onIncrement={() => setQty(o, qty + 1)} />
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 16 }}>
+          <button type="button" className="ch-btn ch-btn-primary ch-btn-block" disabled={count === 0} onClick={() => onConfirm(selection)}>
+            {count === 0 ? "Elige un producto" : `Agregar y continuar · +${formatMoney(extra)}`}
+          </button>
+          <button type="button" className="ch-btn ch-btn-ghost ch-btn-block" onClick={onSkip}>No, gracias</button>
+        </div>
+      </div>
     </div>
   );
 }
@@ -6405,6 +6779,7 @@ function AdminModelCard({ model, isOpen, onToggle, onUpdateModel, onDeleteModel,
           <div style={{ fontSize: 11.5, color: "var(--text-faint)" }}>
             {model.flavors.length} sabor{model.flavors.length === 1 ? "" : "es"} · ${model.priceSingle} / 2x ${model.priceDuo}
             {model.available === false ? " · pausado" : ""}
+            {isUpsellModel(model) ? " · upsell (fuera del catálogo)" : ""}
           </div>
         </div>
         {isOpen ? <ChevronUp size={18} /> : <ChevronDown size={18} />}
@@ -6557,6 +6932,248 @@ function AddModelForm({ onAddModel, onDone }) {
 }
 
 /* ============================================================================
+   EDITOR DE UPSELLS
+   Lo que se ofrece en la ventana que aparece al continuar el pedido.
+============================================================================ */
+// Sin precio de 2 piezas = cada pieza al precio normal.
+function cleanUpsellPrices(priceSingle, priceDuo) {
+  const single = Math.round(Number(priceSingle));
+  if (!(single > 0)) return { error: "Escribe un precio mayor a 0." };
+  const blank = priceDuo == null || String(priceDuo).trim() === "";
+  const duo = blank ? single * 2 : Math.round(Number(priceDuo));
+  if (!(duo > 0)) return { error: "Revisa el precio de 2 piezas." };
+  if (duo > single * 2) return { error: "El precio de 2 piezas no puede ser mayor que comprar 2 por separado." };
+  return { single, duo };
+}
+
+function AdminUpsellsTab({ loadError, stockLevels, onSetStock, onSetModelAsUpsell, onCreate, onUpdate, onUpdateOption, onDelete }) {
+  const [creating, setCreating] = useState(false);
+  const [pick, setPick] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+  const upsells = MODELS.filter(isUpsellModel);
+  const others = MODELS.filter((m) => !isUpsellModel(m));
+
+  async function movePicked() {
+    setBusy(true);
+    setError(null);
+    const r = await onSetModelAsUpsell(pick, true);
+    setBusy(false);
+    if (r.ok) setPick(""); else setError(r.error);
+  }
+
+  return (
+    <div>
+      <div className="ch-section-title" style={{ marginTop: 18 }}>Upsells</div>
+      <p style={{ color: "var(--text-dim)", fontSize: 12.5, marginTop: 0, marginBottom: 12, lineHeight: 1.5 }}>
+        Se ofrecen en una ventana cada vez que un cliente continúa con su pedido. No aparecen en el catálogo.
+      </p>
+
+      {loadError && (
+        <div className="ch-card" style={{ borderColor: "var(--rust)", fontSize: 12.5, lineHeight: 1.5, marginBottom: 12 }}>
+          No se pudieron leer los upsells. {/upsell/.test(loadError) ? "Falta correr el archivo upsells.sql en Supabase." : loadError}
+        </div>
+      )}
+
+      {upsells.length === 0 && !loadError && (
+        <div className="ch-card" style={{ fontSize: 13, color: "var(--text-dim)" }}>
+          Todavía no hay upsells. Pasa aquí un producto del catálogo o crea uno nuevo.
+        </div>
+      )}
+      {upsells.map((model) => (
+        <AdminUpsellCard
+          key={model.id}
+          model={model}
+          stockLevels={stockLevels}
+          onSetStock={onSetStock}
+          onSetModelAsUpsell={onSetModelAsUpsell}
+          onUpdate={onUpdate}
+          onUpdateOption={onUpdateOption}
+          onDelete={onDelete}
+        />
+      ))}
+
+      {creating ? (
+        <div className="ch-card" style={{ marginTop: 12 }}>
+          <div style={{ fontSize: 13.5, fontWeight: 600, marginBottom: 10 }}>Nuevo upsell</div>
+          <UpsellForm withStock submitLabel="Crear upsell" onSubmit={onCreate} onDone={() => setCreating(false)} />
+        </div>
+      ) : (
+        <button className="ch-btn ch-btn-primary ch-btn-block" style={{ marginTop: 12 }} onClick={() => setCreating(true)}>
+          <Plus size={16} /> Crear upsell nuevo
+        </button>
+      )}
+
+      <div className="ch-card" style={{ marginTop: 12 }}>
+        <label className="ch-label" htmlFor="ch-upsell-pick">Pasar un producto del catálogo a upsells</label>
+        <div style={{ display: "flex", gap: 8 }}>
+          <select id="ch-upsell-pick" className="ch-input" value={pick} onChange={(e) => setPick(e.target.value)} style={{ flex: 1, minWidth: 0 }}>
+            <option value="">Elige un producto</option>
+            {others.map((m) => <option key={m.id} value={m.id}>{`${m.name} ${m.subtitle || ""}`.trim()}</option>)}
+          </select>
+          <button className="ch-btn ch-btn-secondary" style={{ padding: "11px 16px", fontSize: 13 }} disabled={!pick || busy} onClick={movePicked}>
+            {busy ? "Pasando…" : "Pasar"}
+          </button>
+        </div>
+        {error && <div style={{ fontSize: 12, color: "var(--rust)", marginTop: 8 }}>{error}</div>}
+      </div>
+    </div>
+  );
+}
+
+function UpsellForm({ initial, withStock, submitLabel, onSubmit, onDone }) {
+  const [form, setForm] = useState(initial || { name: "", description: "", priceSingle: "", priceDuo: "", stock: "" });
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState(null);
+  const field = (k) => ({ className: "ch-input", value: form[k], onChange: (e) => setForm((f) => ({ ...f, [k]: e.target.value })) });
+
+  async function submit() {
+    setSaving(true);
+    setError(null);
+    const r = await onSubmit(form);
+    setSaving(false);
+    if (r.ok) onDone(); else setError(r.error || "No se pudo guardar.");
+  }
+
+  return (
+    <div>
+      <label style={{ display: "block", marginBottom: 12 }}><span className="ch-label">Título</span><input {...field("name")} /></label>
+      <label style={{ display: "block", marginBottom: 12 }}><span className="ch-label">Descripción</span><textarea {...field("description")} className="ch-input ch-textarea" rows={3} /></label>
+      <div style={{ display: "flex", gap: 8, marginBottom: 12, alignItems: "flex-end" }}>
+        <label style={{ flex: 1, minWidth: 0 }}><span className="ch-label">Precio</span><input {...field("priceSingle")} type="number" min={1} inputMode="numeric" /></label>
+        <label style={{ flex: 1, minWidth: 0 }}><span className="ch-label">Precio por 2 (opcional)</span><input {...field("priceDuo")} type="number" min={1} inputMode="numeric" /></label>
+      </div>
+      {withStock && (
+        <label style={{ display: "block", marginBottom: 12 }}><span className="ch-label">Piezas en stock</span><input {...field("stock")} type="number" min={0} inputMode="numeric" /></label>
+      )}
+      {error && <div style={{ fontSize: 12, color: "var(--rust)", marginBottom: 10 }}>{error}</div>}
+      <div style={{ display: "flex", gap: 8 }}>
+        <button className="ch-btn ch-btn-primary" style={{ flex: 1 }} disabled={saving || !form.name.trim() || !form.priceSingle || (withStock && form.stock === "")} onClick={submit}>{saving ? "Guardando…" : submitLabel}</button>
+        <button className="ch-btn ch-btn-secondary" style={{ flex: 1 }} disabled={saving} onClick={onDone}>Cancelar</button>
+      </div>
+    </div>
+  );
+}
+
+function AdminUpsellCard({ model, stockLevels, onSetStock, onSetModelAsUpsell, onUpdate, onUpdateOption, onDelete }) {
+  const [editing, setEditing] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+  const meta = upsellOf(model);
+  const products = PRODUCTS_BY_MODEL[model.id] || [];
+  const hasStock = products.some((p) => isAvailable(p, stockLevels));
+  const hasPromo = model.priceDuo > 0 && model.priceDuo < model.priceSingle * 2;
+  const status = !meta.active
+    ? { text: "Deshabilitado", color: "var(--text-dim)" }
+    : hasStock
+      ? { text: "Habilitado", color: "var(--green)" }
+      : { text: model.available === false ? "Habilitado, pero el producto está pausado: no se muestra" : "Habilitado, pero sin stock: no se muestra", color: "var(--gold)" };
+
+  async function run(action) {
+    setBusy(true);
+    setError(null);
+    const r = await action();
+    setBusy(false);
+    if (!r.ok) setError(r.error || "No se pudo guardar.");
+  }
+  function handleDelete() {
+    if (!window.confirm(`¿Eliminar "${model.name}" y su stock? Esto no se puede deshacer.\n\nSi solo quieres dejar de ofrecerlo, usa Deshabilitar.`)) return;
+    run(() => onDelete(model.id));
+  }
+  const small = { flex: "1 1 auto", fontSize: 12.5, padding: "10px 14px" };
+
+  return (
+    <div className="ch-card" style={{ marginTop: 10 }}>
+      {editing ? (
+        <UpsellForm
+          initial={{ name: model.name, description: meta.description, priceSingle: String(model.priceSingle ?? ""), priceDuo: hasPromo ? String(model.priceDuo) : "" }}
+          submitLabel="Guardar"
+          onSubmit={(form) => onUpdate(model.id, { name: form.name, description: form.description, priceSingle: form.priceSingle, priceDuo: form.priceDuo })}
+          onDone={() => setEditing(false)}
+        />
+      ) : (
+        <>
+          <div style={{ display: "flex", gap: 12, alignItems: "flex-start" }}>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div style={{ fontSize: 15, fontWeight: 600 }}>{model.name}</div>
+              <div style={{ fontSize: 12, color: status.color, marginTop: 2 }}>{status.text}</div>
+            </div>
+            <button
+              type="button" role="switch" aria-checked={meta.active} aria-label={`${meta.active ? "Deshabilitar" : "Habilitar"} ${model.name}`}
+              disabled={busy} onClick={() => run(() => onUpdate(model.id, { active: !meta.active }))}
+              style={{ width: 48, height: 28, borderRadius: 999, flexShrink: 0, padding: 3, cursor: "pointer", border: "1px solid " + (meta.active ? "var(--gold)" : "var(--text-faint)"), background: meta.active ? "var(--gold)" : "var(--surface-2)", display: "flex", justifyContent: meta.active ? "flex-end" : "flex-start", alignItems: "center" }}
+            >
+              <span style={{ width: 20, height: 20, borderRadius: 999, background: meta.active ? "#14150F" : "var(--text-dim)" }} />
+            </button>
+          </div>
+          <div style={{ fontSize: 13, color: "var(--text-dim)", marginTop: 8, lineHeight: 1.5, whiteSpace: "pre-line" }}>{meta.description || "Sin descripción"}</div>
+          <div style={{ marginTop: 8 }}>
+            <span className="ch-serif" style={{ fontSize: 17, color: "var(--gold)" }}>{formatMoney(model.priceSingle)}</span>
+            {hasPromo && <span style={{ fontSize: 12.5, color: "var(--text-dim)" }}> · 2 por {formatMoney(model.priceDuo)}</span>}
+          </div>
+          <div className="ch-flavor-list">
+            {products.map((p) => (
+              <React.Fragment key={p.id}>
+                <AdminStockRow product={p} stock={stockLevels?.[p.id] ?? 0} onSetStock={onSetStock} />
+                {products.length > 1 && <UpsellOptionEditor product={p} onUpdateOption={onUpdateOption} />}
+              </React.Fragment>
+            ))}
+            {products.length === 0 && (
+              <div style={{ fontSize: 12.5, color: "var(--text-dim)", padding: 14 }}>Este producto no tiene sabores ni stock. Agrégale uno en la pestaña Productos para que se pueda ofrecer.</div>
+            )}
+          </div>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 12 }}>
+            <button className="ch-btn ch-btn-secondary" style={small} disabled={busy} onClick={() => setEditing(true)}>Editar</button>
+            <button className="ch-btn ch-btn-secondary" style={small} disabled={busy} onClick={() => run(() => onSetModelAsUpsell(model.id, false))}>Regresar al catálogo</button>
+            <button className="ch-btn ch-btn-secondary" style={{ ...small, color: "var(--rust)" }} disabled={busy} onClick={handleDelete}>Eliminar</button>
+          </div>
+        </>
+      )}
+      {error && <div style={{ fontSize: 12, color: "var(--rust)", marginTop: 10 }}>{error}</div>}
+    </div>
+  );
+}
+
+// Cuando un upsell tiene varias opciones, cada una sale como su propia tarjeta
+// en la ventana y puede llevar su nombre y descripción.
+function UpsellOptionEditor({ product, onUpdateOption }) {
+  const saved = (product.dbId != null && UPSELL_META.flavors[String(product.dbId)]) || "";
+  const [open, setOpen] = useState(false);
+  const [name, setName] = useState(product.name);
+  const [description, setDescription] = useState(saved);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState(null);
+
+  async function save() {
+    setSaving(true);
+    setError(null);
+    const r = await onUpdateOption(product.id, { name, description });
+    setSaving(false);
+    if (r.ok) setOpen(false); else setError(r.error);
+  }
+
+  if (!open) {
+    return (
+      <div className="ch-flavor-row">
+        <div style={{ flex: 1, minWidth: 0, fontSize: 12.5, color: "var(--text-dim)" }}>{saved || "Usa la descripción general"}</div>
+        <button className="ch-btn ch-btn-secondary" style={{ padding: "6px 10px", fontSize: 12 }} onClick={() => { setName(product.name); setDescription(saved); setOpen(true); }}>Editar opción</button>
+      </div>
+    );
+  }
+  return (
+    <div style={{ padding: 14, borderBottom: "1px solid var(--border)" }}>
+      <label style={{ display: "block", marginBottom: 10 }}><span className="ch-label">Nombre de la opción</span><input className="ch-input" value={name} onChange={(e) => setName(e.target.value)} /></label>
+      <label style={{ display: "block", marginBottom: 10 }}><span className="ch-label">Descripción de la opción</span><textarea className="ch-input ch-textarea" rows={2} value={description} onChange={(e) => setDescription(e.target.value)} /></label>
+      {error && <div style={{ fontSize: 12, color: "var(--rust)", marginBottom: 10 }}>{error}</div>}
+      <div style={{ display: "flex", gap: 8 }}>
+        <button className="ch-btn ch-btn-primary" style={{ flex: 1, fontSize: 12.5 }} disabled={saving || !name.trim()} onClick={save}>Guardar opción</button>
+        <button className="ch-btn ch-btn-secondary" style={{ flex: 1, fontSize: 12.5 }} disabled={saving} onClick={() => setOpen(false)}>Cancelar</button>
+      </div>
+    </div>
+  );
+}
+
+/* ============================================================================
    PUERTA DE ADMINISTRADOR
    Pantalla mínima, sin logo de cliente ni menú, para que quien llega aquí
    sepa que salió del recorrido normal de la tienda. Solo pide el código.
@@ -6624,7 +7241,7 @@ function AdminGateView({ onSuccess, onCancel }) {
   );
 }
 
-function AdminView({ customers, orders, stockLevels, onConfirmOrder, onCancelOrder, onUpdateOrderItemQty, onApplyPromoToOrder, onRegisterManualSale, onSetStock, catalogVersion, onAddModel, onUpdateModel, onDeleteModel, onAddFlavor, onDeleteFlavor, onExit, onRefreshOrders, soundOn, onToggleSound, ordersLoading, rewardsToDeliver, onMarkRewardDelivered }) {
+function AdminView({ customers, orders, stockLevels, onConfirmOrder, onCancelOrder, onUpdateOrderItemQty, onApplyPromoToOrder, onRegisterManualSale, onSetStock, catalogVersion, onAddModel, onUpdateModel, onDeleteModel, onAddFlavor, onDeleteFlavor, upsellError, onSetModelAsUpsell, onCreateUpsell, onUpdateUpsell, onUpdateUpsellOption, onDeleteUpsell, onExit, onRefreshOrders, soundOn, onToggleSound, ordersLoading, rewardsToDeliver, onMarkRewardDelivered }) {
   const [tab, setTab] = useState("pedidos");
   const stats = useMemo(() => computeAdminStats(customers, orders), [customers, orders]);
 
@@ -6678,6 +7295,13 @@ function AdminView({ customers, orders, stockLevels, onConfirmOrder, onCancelOrd
           Productos
         </button>
         <button
+          className={"ch-btn " + (tab === "upsells" ? "ch-btn-primary" : "ch-btn-secondary")}
+          style={{ flex: "0 0 auto", padding: "11px 16px", fontSize: 13 }}
+          onClick={() => setTab("upsells")}
+        >
+          Upsells
+        </button>
+        <button
           className={"ch-btn " + (tab === "estadisticas" ? "ch-btn-primary" : "ch-btn-secondary")}
           style={{ flex: "0 0 auto", padding: "11px 16px", fontSize: 13 }}
           onClick={() => setTab("estadisticas")}
@@ -6717,6 +7341,17 @@ function AdminView({ customers, orders, stockLevels, onConfirmOrder, onCancelOrd
           onDeleteModel={onDeleteModel}
           onAddFlavor={onAddFlavor}
           onDeleteFlavor={onDeleteFlavor}
+        />
+      ) : tab === "upsells" ? (
+        <AdminUpsellsTab
+          loadError={upsellError}
+          stockLevels={stockLevels}
+          onSetStock={onSetStock}
+          onSetModelAsUpsell={onSetModelAsUpsell}
+          onCreate={onCreateUpsell}
+          onUpdate={onUpdateUpsell}
+          onUpdateOption={onUpdateUpsellOption}
+          onDelete={onDeleteUpsell}
         />
       ) : (
         <AdminStatsTab stats={stats} stockLevels={stockLevels} customers={customers} orders={orders} />

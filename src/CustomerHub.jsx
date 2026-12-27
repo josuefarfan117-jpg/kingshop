@@ -846,29 +846,23 @@ function remainingStock(product, stockLevels) {
 }
 
 /* ----------------------------------------------------------------------------
-   UPSELLS (ventana "¿Te gustaría agregar…?" antes de pagar)
-   Un upsell es un modelo normal de la tabla `modelos` marcado con es_upsell:
-   usa el mismo precio, stock, pedidos y reportes que cualquier producto. Lo
-   único que cambia es dónde se ve: NO sale en el catálogo, en promociones ni
-   en "Lo más vendido"; solo en la ventana que aparece al continuar el pedido.
-     modelos.es_upsell            -> es upsell (fuera del catálogo)
-     modelos.upsell_activo        -> habilitado / deshabilitado desde el panel
-     modelos.upsell_descripcion   -> descripción que ve el cliente
-     sabores.upsell_descripcion   -> descripción propia de cada opción (opcional)
+   UPSELLS (ventana que aparece al continuar el pedido)
+   Se organizan así:   Upsell "Cereales" > producto > presentación (caja, sobre)
+   Cada presentación es un modelo normal de `modelos` con un solo sabor: por eso
+   usa el mismo precio, stock, pedidos y reportes que cualquier producto. No
+   sale en el catálogo, en promociones ni en "Lo más vendido".
+     modelos: es_upsell, upsell_activo, upsell_grupo ("Cereales"),
+              upsell_presentacion ("Caja" / "Sobre"), upsell_descripcion
+     sabores: upsell_producto, upsell_descripcion, upsell_imagen
    Se guarda una copia en el navegador para que, al abrir la página, un upsell
    no se asome en el catálogo mientras responde Supabase.
 ---------------------------------------------------------------------------- */
-const UPSELL_POPUP_TITLE = "¿Te gustaría agregar a tu carrito nuestros nuevos productos?";
-const UPSELL_CACHE_KEY = "king_upsells_v1";
+const UPSELL_CACHE_KEY = "king_upsells_v2";
 let UPSELL_META = { models: {}, flavors: {} };
 try {
   const cached = JSON.parse(window.localStorage.getItem(UPSELL_CACHE_KEY) || "null");
   if (cached && cached.models && cached.flavors) UPSELL_META = cached;
 } catch (e) { /* sin copia guardada */ }
-function setUpsellMeta(next) {
-  UPSELL_META = next;
-  try { window.localStorage.setItem(UPSELL_CACHE_KEY, JSON.stringify(next)); } catch (e) { /* ok */ }
-}
 function modelDbId(model) {
   return String(model.dbId ?? String(model.id).replace(/^m_/, ""));
 }
@@ -878,41 +872,102 @@ function upsellOf(model) {
 function isUpsellModel(model) {
   return !!upsellOf(model);
 }
-async function fetchUpsellMeta() {
+
+// Lee los upsells de Supabase y pone al día MODELS/PRODUCTS con ellos (precio,
+// nombre, stock y los que se hayan creado después de abrir la página).
+async function syncUpsells() {
   try {
-    const [m, f] = await Promise.all([
-      supabase.from("modelos").select("id, upsell_activo, upsell_descripcion").eq("es_upsell", true),
-      supabase.from("sabores").select("id, upsell_descripcion").not("upsell_descripcion", "is", null),
-    ]);
-    const error = m.error || f.error;
-    if (error) { console.warn("fetchUpsellMeta:", error.message); return { ok: false, error: error.message }; }
+    const m = await supabase.from("modelos")
+      .select("id, name, subtitle, price_single, price_duo, active, upsell_activo, upsell_descripcion, upsell_grupo, upsell_presentacion")
+      .eq("es_upsell", true);
+    if (m.error) { console.warn("syncUpsells:", m.error.message); return { ok: false, error: m.error.message }; }
+    const rows = m.data || [];
+    let sabores = [];
+    if (rows.length > 0) {
+      const f = await supabase.from("sabores")
+        .select("id, model_id, name, stock, upsell_producto, upsell_descripcion, upsell_imagen")
+        .in("model_id", rows.map((r) => r.id));
+      if (f.error) { console.warn("syncUpsells:", f.error.message); return { ok: false, error: f.error.message }; }
+      sabores = (f.data || []).sort((a, b) => Number(a.id) - Number(b.id));
+    }
+
     const next = { models: {}, flavors: {} };
-    for (const r of m.data || []) next.models[String(r.id)] = { active: r.upsell_activo !== false, description: r.upsell_descripcion || "" };
-    for (const r of f.data || []) next.flavors[String(r.id)] = r.upsell_descripcion;
-    setUpsellMeta(next);
-    return { ok: true };
+    const stock = {};
+    for (const r of rows.sort((a, b) => Number(a.id) - Number(b.id))) {
+      next.models[String(r.id)] = {
+        active: r.upsell_activo !== false, description: r.upsell_descripcion || "",
+        group: r.upsell_grupo || "", presentation: r.upsell_presentacion || "",
+      };
+      let model = MODELS.find((x) => modelDbId(x) === String(r.id));
+      if (!model) {
+        model = { id: `m_${r.id}`, dbId: r.id, icon: "🎁", specs: [], flavors: [], available: r.active !== false };
+        MODELS.push(model);
+      }
+      Object.assign(model, { name: r.name, subtitle: r.subtitle || "", priceSingle: Number(r.price_single), priceDuo: Number(r.price_duo) });
+      const own = sabores.filter((f) => String(f.model_id) === String(r.id));
+      model.flavors = own.map((f) => {
+        next.flavors[String(f.id)] = { product: f.upsell_producto || "", description: f.upsell_descripcion || "", image: f.upsell_imagen || "" };
+        const qty = Number(f.stock) || 0;
+        let product = PRODUCTS.find((p) => p.dbId != null && String(p.dbId) === String(f.id));
+        if (!product) { product = { id: `f_${f.id}`, dbId: f.id, image: "vape" }; PRODUCTS.push(product); }
+        Object.assign(product, {
+          modelId: model.id, name: f.name, description: `${model.name} · ${model.subtitle}`,
+          price: model.priceSingle, stock: qty, available: model.available !== false && qty > 0,
+        });
+        stock[product.id] = qty;
+        INITIAL_STOCK[product.id] = qty;
+        return { name: f.name, stock: qty, dbId: f.id, productId: product.id };
+      });
+      PRODUCTS_BY_MODEL[model.id] = own.map((f) => PRODUCTS.find((p) => String(p.dbId) === String(f.id)));
+    }
+    UPSELL_META = next;
+    try { window.localStorage.setItem(UPSELL_CACHE_KEY, JSON.stringify(next)); } catch (e) { /* sin espacio: no pasa nada */ }
+    return { ok: true, stock };
   } catch (e) {
-    console.warn("fetchUpsellMeta:", e);
+    console.warn("syncUpsells:", e);
     return { ok: false, error: String(e?.message || e) };
   }
 }
-// Lo que se ofrece en la ventana: una tarjeta por opción con stock que todavía
-// se pueda agregar (descontando lo que ya lleva en el carrito).
-function computeUpsellOptions(stockLevels, cart) {
-  return MODELS.filter((m) => upsellOf(m)?.active).flatMap((model) => {
-    const all = PRODUCTS_BY_MODEL[model.id] || [];
-    return all
-      .filter((p) => isAvailable(p, stockLevels))
-      .map((product) => ({
-        product,
-        model,
-        title: all.length > 1 ? product.name : model.name,
-        eyebrow: all.length > 1 ? model.name : "",
-        description: (product.dbId != null && UPSELL_META.flavors[String(product.dbId)]) || upsellOf(model).description,
-        max: remainingStock(product, stockLevels) - (cart[product.id] || 0),
-      }))
-      .filter((o) => o.max > 0);
-  });
+
+// [{ name, active, products: [{ name, description, image, options: [{ label, model, product }] }] }]
+// Un producto pasado del catálogo que todavía no se edita usa sus propios
+// nombres: con varios sabores, cada sabor cuenta como un producto.
+function upsellGroups() {
+  const groups = [];
+  for (const model of MODELS) {
+    const meta = upsellOf(model);
+    if (!meta) continue;
+    const groupName = meta.group || model.name;
+    let group = groups.find((g) => g.name === groupName);
+    if (!group) { group = { name: groupName, active: false, models: [], products: [] }; groups.push(group); }
+    group.models.push(model);
+    group.active = group.active || meta.active;
+    const own = PRODUCTS_BY_MODEL[model.id] || [];
+    for (const product of own) {
+      const info = UPSELL_META.flavors[String(product.dbId)] || {};
+      const name = info.product || (own.length > 1 ? product.name : model.name);
+      let entry = group.products.find((x) => x.name === name);
+      if (!entry) { entry = { name, description: "", image: "", options: [] }; group.products.push(entry); }
+      entry.description = entry.description || info.description || meta.description;
+      entry.image = entry.image || info.image || model.referenceImage || "";
+      entry.options.push({ label: meta.presentation || (/caja/i.test(`${model.name} ${product.name}`) ? "Caja" : "Pieza"), model, product });
+    }
+  }
+  return groups;
+}
+// Lo que se le puede ofrecer al cliente ahora mismo: habilitado y con stock,
+// descontando lo que ya lleva en el carrito.
+function offerableUpsells(stockLevels, cart) {
+  return upsellGroups().filter((g) => g.active).map((g) => ({
+    ...g,
+    products: g.products.map((pr) => ({
+      ...pr,
+      options: pr.options
+        .filter((o) => upsellOf(o.model).active && isAvailable(o.product, stockLevels))
+        .map((o) => ({ ...o, max: remainingStock(o.product, stockLevels) - (cart[o.product.id] || 0) }))
+        .filter((o) => o.max > 0),
+    })).filter((pr) => pr.options.length > 0),
+  })).filter((g) => g.products.length > 0);
 }
 
 const PROMOTIONS = [
@@ -1057,8 +1112,9 @@ function computeCartPricing(cartList) {
     const model = MODELS.find((m) => m.id === modelId);
     const items = byModel[modelId];
     const totalQty = items.reduce((s, i) => s + i.qty, 0);
-    const bundles = Math.floor(totalQty / 2);
-    const remainder = totalQty % 2;
+    // Sin descuento por par (2 piezas = el doble) no se anuncia ninguna promo.
+    const bundles = model.priceDuo === model.priceSingle * 2 ? 0 : Math.floor(totalQty / 2);
+    const remainder = totalQty - bundles * 2;
     const total = bundles * model.priceDuo + remainder * model.priceSingle;
     const naiveTotal = totalQty * model.priceSingle;
     const savings = naiveTotal - total;
@@ -1650,12 +1706,15 @@ export default function CustomerHub() {
   // Upsells: se leen al abrir la página y otra vez al entrar al carrito, para
   // respetar lo último que se habilitó o deshabilitó en el panel.
   const [upsellError, setUpsellError] = useState(null);
-  const [upsellOpen, setUpsellOpen] = useState(false);
+  const [upsellOffer, setUpsellOffer] = useState(null); // upsells de la ventana abierta
   const upsellSeenRef = useRef(false); // ya se mostró en ESTA compra
   async function refreshUpsells() {
-    const r = await fetchUpsellMeta();
+    const r = await syncUpsells();
     setUpsellError(r.ok ? null : r.error);
-    if (r.ok) bumpCatalog();
+    if (r.ok) {
+      setStockLevels((s) => ({ ...s, ...r.stock }));
+      bumpCatalog();
+    }
     return r;
   }
 
@@ -2095,7 +2154,7 @@ export default function CustomerHub() {
   }
   const cartList = useMemo(
     () => Object.entries(cart).map(([id, qty]) => ({ product: PRODUCTS.find((p) => p.id === id), qty })).filter((i) => i.product && i.qty > 0),
-    [cart]
+    [cart, catalogVersion]
   );
   const cartCount = cartList.reduce((s, i) => s + i.qty, 0);
   const cartPricing = useMemo(() => computeCartPricing(cartList), [cartList]);
@@ -2108,15 +2167,17 @@ export default function CustomerHub() {
   useEffect(() => { if (cartCount === 0) upsellSeenRef.current = false; }, [cartCount]);
 
   function startCheckout() {
-    if (!upsellSeenRef.current && computeUpsellOptions(stockLevels, cart).length > 0) { setUpsellOpen(true); return; }
+    const offer = upsellSeenRef.current ? [] : offerableUpsells(stockLevels, cart);
+    if (offer.length > 0) { setUpsellOffer(offer); return; }
     requireAuth("checkout");
   }
+  // selection = { productId: cantidad }, vacío si a todo dijo "Por ahora no".
   function finishUpsell(selection) {
-    const chosen = Object.entries(selection || {}).filter(([, qty]) => qty > 0);
+    const chosen = Object.entries(selection).filter(([, qty]) => qty > 0);
     for (const [productId, qty] of chosen) changeCartQty(productId, qty);
     upsellSeenRef.current = true;
-    setUpsellOpen(false);
-    if (chosen.length > 0) showToast("Agregado a tu pedido");
+    setUpsellOffer(null);
+    if (chosen.length > 0) showToast("Agregado a tu carrito");
     requireAuth("checkout");
   }
 
@@ -2753,161 +2814,103 @@ export default function CustomerHub() {
 
   /* --------------------------------------------------------------------
      EDITOR DE UPSELLS
-     Primero se guarda en Supabase y solo si funciona se refleja en pantalla.
-     A diferencia del editor de productos, aquí nunca se guarda "solo en esta
-     sesión": un upsell que no llegó a la base no lo vería ningún cliente.
+     Todo se escribe en Supabase y después se vuelve a leer de ahí, así el
+     panel siempre muestra lo que de verdad quedó guardado.
   -------------------------------------------------------------------- */
-  const upsellSaveError = (error) => {
-    const msg = error?.message || String(error || "");
-    return /es_upsell|upsell_/.test(msg)
-      ? "Falta correr el archivo upsells.sql en Supabase."
-      : "No se pudo guardar en Supabase" + (msg ? ": " + msg : ".");
-  };
-  async function writeRow(table, id, changes) {
+  async function upsellWrite(work) {
+    let result = { ok: true };
     try {
-      const { data, error } = await supabase.from(table).update(changes).eq("id", id).select("id");
-      if (error) return { ok: false, error: upsellSaveError(error) };
-      if (!data || data.length === 0) return { ok: false, error: "No se guardó. Puede que tu sesión de administrador haya caducado: sal del panel y vuelve a entrar." };
-      return { ok: true };
+      await work();
     } catch (err) {
-      return { ok: false, error: "Sin conexión con Supabase. Intenta de nuevo." };
+      const msg = err?.message || String(err);
+      result = { ok: false, error: /es_upsell|upsell_/.test(msg) ? "Falta correr el archivo upsells.sql en Supabase." : msg };
     }
+    await refreshUpsells();
+    return result;
   }
-  function patchUpsellMeta(model, entry) {
-    const models = { ...UPSELL_META.models };
-    if (entry) models[modelDbId(model)] = entry; else delete models[modelDbId(model)];
-    setUpsellMeta({ ...UPSELL_META, models });
-    bumpCatalog();
+  async function dbUpdate(table, id, changes) {
+    const { data, error } = await supabase.from(table).update(changes).eq("id", id).select("id");
+    if (error) throw new Error("No se pudo guardar en Supabase: " + error.message);
+    if (!data || data.length === 0) throw new Error("No se guardó. Puede que tu sesión de administrador haya caducado: sal del panel y vuelve a entrar.");
   }
-
-  // Convierte un producto del catálogo en upsell, o lo regresa al catálogo.
-  async function setModelAsUpsell(modelId, on) {
-    const model = MODELS.find((m) => m.id === modelId);
-    if (!model) return { ok: false, error: "Producto no encontrado." };
-    const r = await writeRow("modelos", modelDbId(model), on ? { es_upsell: true, upsell_activo: true } : { es_upsell: false });
-    if (!r.ok) return r;
-    patchUpsellMeta(model, on ? { active: true, description: "" } : null);
-    if (on) await refreshUpsells(); // recupera la descripción si ya tenía una
-    return { ok: true };
+  async function dbInsert(table, row) {
+    const { data, error } = await supabase.from(table).insert(row).select("id").single();
+    if (error) throw new Error("No se pudo guardar en Supabase: " + error.message);
+    return data.id;
   }
-
-  async function updateUpsell(modelId, changes) {
-    const model = MODELS.find((m) => m.id === modelId);
-    const meta = upsellOf(model);
-    if (!model || !meta) return { ok: false, error: "Upsell no encontrado." };
-    const db = {};
-    if (changes.active != null) db.upsell_activo = changes.active;
-    if (changes.description != null) db.upsell_descripcion = changes.description.trim();
-    if (changes.name != null) {
-      db.name = changes.name.trim();
-      if (!db.name) return { ok: false, error: "El título no puede quedar vacío." };
-    }
-    if (changes.priceSingle != null) {
-      const prices = cleanUpsellPrices(changes.priceSingle, changes.priceDuo);
-      if (prices.error) return { ok: false, error: prices.error };
-      db.price_single = prices.single;
-      db.price_duo = prices.duo;
-    }
-    const r = await writeRow("modelos", modelDbId(model), db);
-    if (!r.ok) return r;
-
-    const oldName = model.name;
-    const own = PRODUCTS_BY_MODEL[model.id] || [];
-    if (db.name != null) model.name = db.name;
-    if (db.price_single != null) {
-      model.priceSingle = db.price_single;
-      model.priceDuo = db.price_duo;
-      own.forEach((p) => { p.price = db.price_single; });
-    }
-    patchUpsellMeta(model, {
-      active: changes.active != null ? changes.active : meta.active,
-      description: db.upsell_descripcion != null ? db.upsell_descripcion : meta.description,
-    });
-    // Con una sola opción, su nombre es el mismo título: se renombran juntos
-    // para que el carrito y el mensaje de WhatsApp digan lo mismo.
-    if (db.name != null && db.name !== oldName && own.length === 1 && own[0].name === oldName) {
-      return updateUpsellOption(own[0].id, { name: db.name });
-    }
-    return { ok: true };
+  async function removeUpsellOption({ product }) {
+    const model = MODELS.find((m) => m.id === product.modelId);
+    if (!model) return; // ya no existe
+    const alone = (PRODUCTS_BY_MODEL[model.id] || []).length <= 1;
+    const r = alone ? await deleteModel(model.id) : await deleteFlavor(product.id);
+    if (!r.ok) throw new Error(r.error);
   }
-
-  async function updateUpsellOption(productId, { name, description }) {
-    const product = PRODUCTS.find((p) => p.id === productId);
-    if (!product || product.dbId == null) return { ok: false, error: "Esta opción no existe en Supabase." };
-    const db = {};
-    if (name != null) {
-      db.name = name.trim();
-      if (!db.name) return { ok: false, error: "El nombre no puede quedar vacío." };
-    }
-    if (description != null) db.upsell_descripcion = description.trim() || null;
-    const r = await writeRow("sabores", product.dbId, db);
-    if (!r.ok) return r;
-    if (db.name != null) {
-      const flavor = MODELS.find((m) => m.id === product.modelId)?.flavors.find((f) => f.dbId === product.dbId);
-      if (flavor) flavor.name = db.name;
-      product.name = db.name;
-    }
-    if (description != null) {
-      const flavors = { ...UPSELL_META.flavors };
-      if (db.upsell_descripcion) flavors[String(product.dbId)] = db.upsell_descripcion; else delete flavors[String(product.dbId)];
-      setUpsellMeta({ ...UPSELL_META, flavors });
-    }
-    bumpCatalog();
-    return { ok: true };
-  }
-
-  async function createUpsell({ name, description, priceSingle, priceDuo, stock }) {
-    const cleanName = (name || "").trim();
-    if (!cleanName) return { ok: false, error: "Ponle un título al upsell." };
-    const prices = cleanUpsellPrices(priceSingle, priceDuo);
-    if (prices.error) return { ok: false, error: prices.error };
-    const cleanDesc = (description || "").trim();
-    const cleanStock = Math.max(0, Math.round(Number(stock) || 0));
-
-    let modelRow, flavorRow;
-    try {
-      const m = await supabase.from("modelos").insert({
-        name: cleanName, subtitle: "", price_single: prices.single, price_duo: prices.duo,
-        active: true, sort_order: MODELS.length,
-        es_upsell: true, upsell_activo: true, upsell_descripcion: cleanDesc,
-      }).select("id").single();
-      if (m.error) return { ok: false, error: upsellSaveError(m.error) };
-      modelRow = m.data;
-      const f = await supabase.from("sabores").insert({ model_id: modelRow.id, name: cleanName, stock: cleanStock }).select("id").single();
-      if (f.error) {
-        await supabase.from("modelos").delete().eq("id", modelRow.id); // no dejar un upsell a medias
-        return { ok: false, error: upsellSaveError(f.error) };
+  const upsellAdmin = {
+    // Pasa un producto del catálogo a upsells.
+    addFromCatalog: (modelId) => upsellWrite(() =>
+      dbUpdate("modelos", modelDbId(MODELS.find((m) => m.id === modelId)), { es_upsell: true, upsell_activo: true })),
+    backToCatalog: (group) => upsellWrite(async () => {
+      const models = [...group.models];
+      for (const m of models) {
+        await dbUpdate("modelos", modelDbId(m), { es_upsell: false });
+        delete UPSELL_META.models[modelDbId(m)];
       }
-      flavorRow = f.data;
-    } catch (err) {
-      return { ok: false, error: "Sin conexión con Supabase. Actualiza la página para ver si alcanzó a guardarse." };
-    }
-
-    const model = {
-      id: `m_${modelRow.id}`, dbId: modelRow.id, name: cleanName, subtitle: "", icon: "🎁",
-      priceSingle: prices.single, priceDuo: prices.duo, specs: [],
-      flavors: [{ name: cleanName, stock: cleanStock, dbId: flavorRow.id, productId: `f_${flavorRow.id}` }],
-    };
-    const product = {
-      id: `f_${flavorRow.id}`, dbId: flavorRow.id, modelId: model.id, name: cleanName, description: cleanName,
-      price: prices.single, stock: cleanStock, available: cleanStock > 0, image: "vape",
-    };
-    MODELS.push(model);
-    PRODUCTS.push(product);
-    PRODUCTS_BY_MODEL[model.id] = [product];
-    INITIAL_STOCK[product.id] = cleanStock;
-    setStockLevels((s) => ({ ...s, [product.id]: cleanStock }));
-    patchUpsellMeta(model, { active: true, description: cleanDesc });
-    return { ok: true };
-  }
-
-  // Borra el producto por completo (igual que "Eliminar modelo").
-  async function deleteUpsell(modelId) {
-    const model = MODELS.find((m) => m.id === modelId);
-    const r = await deleteModel(modelId);
-    if (r.ok && model) patchUpsellMeta(model, null);
-    return r;
-  }
+    }),
+    setActive: (group, active) => upsellWrite(async () => {
+      for (const m of group.models) await dbUpdate("modelos", modelDbId(m), { upsell_activo: active });
+    }),
+    // Ponerle a dos upsells el mismo nombre los junta en una sola ventana.
+    renameGroup: (group, name) => upsellWrite(async () => {
+      const target = upsellGroups().find((g) => g.name === name.trim());
+      for (const m of group.models) {
+        await dbUpdate("modelos", modelDbId(m), { upsell_grupo: name.trim(), ...(target ? { upsell_activo: target.active } : {}) });
+      }
+    }),
+    deleteProducts: (products) => upsellWrite(async () => {
+      for (const pr of products) for (const o of pr.options) await removeUpsellOption(o);
+    }),
+    // form = { name, description, image, options: [{ option?, label, priceSingle, priceDuo, stock }] }
+    saveProduct: ({ groupName, active, original, form }) => upsellWrite(async () => {
+      const name = form.name.trim();
+      for (const row of form.options) {
+        const label = row.label.trim();
+        const price = cleanUpsellPrices(row.priceSingle, row.priceDuo);
+        const modelo = {
+          name, subtitle: label, price_single: price.single, price_duo: price.duo,
+          es_upsell: true, upsell_activo: active, upsell_grupo: groupName.trim(), upsell_presentacion: label,
+        };
+        const sabor = {
+          name: `${name} (${label})`, upsell_producto: name,
+          upsell_descripcion: form.description.trim() || null, upsell_imagen: form.image || null,
+        };
+        const newModel = () => dbInsert("modelos", { ...modelo, active: true, sort_order: MODELS.length });
+        // Si un intento anterior se quedó a medias, usa lo que sí alcanzó a
+        // guardarse en vez de duplicarlo.
+        const option = row.option || upsellGroups().find((g) => g.name === groupName.trim())
+          ?.products.find((pr) => pr.name === name)?.options.find((o) => o.label === label);
+        const current = option && MODELS.find((m) => m.id === option.product.modelId);
+        if (!current) {
+          const id = await newModel();
+          try {
+            await dbInsert("sabores", { ...sabor, model_id: id, stock: Math.max(0, Math.round(Number(row.stock) || 0)) });
+          } catch (err) {
+            await supabase.from("modelos").delete().eq("id", id); // no dejar una presentación a medias
+            throw err;
+          }
+        } else if ((PRODUCTS_BY_MODEL[current.id] || []).length > 1) {
+          // Comparte precio con otros sabores del mismo modelo: se separa en el
+          // suyo para que tenga su propio precio. Conserva su stock.
+          const id = await newModel();
+          await dbUpdate("sabores", option.product.dbId, { ...sabor, model_id: id });
+        } else {
+          await dbUpdate("modelos", modelDbId(current), modelo);
+          await dbUpdate("sabores", option.product.dbId, sabor);
+        }
+      }
+      const kept = form.options.map((r) => r.option?.product.id);
+      for (const o of original?.options || []) if (!kept.includes(o.product.id)) await removeUpsellOption(o);
+    }),
+  };
 
   // Cancela un pedido pendiente. Primero se guarda en Supabase y SOLO si eso
   // funciona se refleja en pantalla — así nunca se ve "Cancelado" algo que
@@ -3169,11 +3172,7 @@ export default function CustomerHub() {
               onAddFlavor={addFlavor}
               onDeleteFlavor={deleteFlavor}
               upsellError={upsellError}
-              onSetModelAsUpsell={setModelAsUpsell}
-              onCreateUpsell={createUpsell}
-              onUpdateUpsell={updateUpsell}
-              onUpdateUpsellOption={updateUpsellOption}
-              onDeleteUpsell={deleteUpsell}
+              upsellAdmin={upsellAdmin}
               onExit={revokeAdminAccess}
               onRefreshOrders={() => refreshOrdersFromSupabase()}
               soundOn={adminSoundOn}
@@ -3218,14 +3217,8 @@ export default function CustomerHub() {
         />
       )}
 
-      {upsellOpen && view === "cart" && (
-        <UpsellModal
-          options={computeUpsellOptions(stockLevels, cart)}
-          cartList={cartList}
-          onClose={() => setUpsellOpen(false)}
-          onSkip={() => finishUpsell(null)}
-          onConfirm={finishUpsell}
-        />
+      {upsellOffer && view === "cart" && (
+        <UpsellModal groups={upsellOffer} cartList={cartList} onClose={() => setUpsellOffer(null)} onFinish={finishUpsell} />
       )}
 
       {toast && <div className="ch-toast">{toast}</div>}
@@ -4914,95 +4907,179 @@ function CartView({ cartList, pricing, onChangeQty, onBack, onGoToCheckout }) {
 
 /* ----------------------------------------------------------------------------
    VENTANA DE UPSELLS
-   Aparece al tocar "Continuar con el pedido". Tocar una tarjeta la selecciona;
-   ya seleccionada se puede subir la cantidad. Cerrar (X o fuera de la ventana)
-   regresa al carrito; "No, gracias" sigue al pago sin agregar nada.
+   1) Pregunta con las imágenes juntas: "Sí, quiero" / "Por ahora no".
+   2) Si dice que sí: elige el producto, luego la presentación y la cantidad.
+   Cerrar (X o fuera de la ventana) regresa al carrito sin agregar nada.
 ---------------------------------------------------------------------------- */
-function UpsellModal({ options, cartList, onClose, onSkip, onConfirm }) {
-  const [selection, setSelection] = useState({}); // { productId: qty }
+function UpsellPhoto({ src, height }) {
+  return (
+    <span style={{ display: "flex", alignItems: "center", justifyContent: "center", width: "100%", height, borderRadius: 12, overflow: "hidden", background: src ? "#fff" : "var(--surface-2)" }}>
+      {src ? <img src={src} alt="" style={{ width: "100%", height: "100%", objectFit: "contain" }} /> : <Gift size={30} color="var(--gold)" />}
+    </span>
+  );
+}
+function UpsellPrices({ options }) {
+  return options.map((o) => (
+    <span key={o.product.id} style={{ display: "flex", justifyContent: "space-between", gap: 6, alignItems: "baseline", flexWrap: "wrap", fontSize: 12.5, marginTop: 3 }}>
+      <span style={{ color: "var(--text-dim)" }}>{o.label}</span>
+      <span className="ch-serif" style={{ fontSize: 15.5, color: "var(--gold)" }}>{formatMoney(o.model.priceSingle)}</span>
+    </span>
+  ));
+}
+
+function UpsellModal({ groups, cartList, onClose, onFinish }) {
+  const [index, setIndex] = useState(0);
+  const [choosing, setChoosing] = useState(false);
+  const [openName, setOpenName] = useState(null); // producto que se está eligiendo
+  const [picks, setPicks] = useState({}); // { "grupo|producto": { id, qty } }
   useEffect(() => {
     const onEsc = (e) => { if (e.key === "Escape") onClose(); };
     window.addEventListener("keydown", onEsc);
     return () => window.removeEventListener("keydown", onEsc);
   }, [onClose]);
 
-  const setQty = (o, qty) => setSelection((s) => ({ ...s, [o.product.id]: Math.max(0, Math.min(o.max, qty)) }));
-  // Lo que de verdad sube el pedido, con la promo de 2 piezas ya aplicada.
+  const group = groups[index];
+  const keyOf = (pr, g = group) => `${g.name}|${pr.name}`;
+  const open = group.products.find((pr) => pr.name === openName) || null;
+  const openPick = open && picks[keyOf(open)];
+  const openOption = openPick && open.options.find((o) => o.product.id === openPick.id);
+  const setPick = (pr, pick) => setPicks((all) => {
+    const next = { ...all };
+    if (pick && pick.qty > 0) next[keyOf(pr)] = pick; else delete next[keyOf(pr)];
+    return next;
+  });
+
+  // Lo que sube el pedido con lo elegido en esta pregunta (promo de 2 incluida).
+  const chosen = group.products.flatMap((pr) => {
+    const pick = picks[keyOf(pr)];
+    const option = pick && pr.options.find((o) => o.product.id === pick.id);
+    return option ? [{ product: option.product, qty: pick.qty }] : [];
+  });
   const merged = cartList.map((i) => ({ ...i }));
-  for (const o of options) {
-    const qty = selection[o.product.id] || 0;
-    if (qty === 0) continue;
-    const existing = merged.find((i) => i.product.id === o.product.id);
-    if (existing) existing.qty += qty; else merged.push({ product: o.product, qty });
+  for (const c of chosen) {
+    const existing = merged.find((i) => i.product.id === c.product.id);
+    if (existing) existing.qty += c.qty; else merged.push({ ...c });
   }
   const extra = computeCartPricing(merged).total - computeCartPricing(cartList).total;
-  const count = options.reduce((n, o) => n + (selection[o.product.id] || 0), 0);
 
+  function goNext(finalPicks) {
+    if (index + 1 < groups.length) {
+      setPicks(finalPicks); setIndex(index + 1); setChoosing(false); setOpenName(null);
+      return;
+    }
+    onFinish(Object.fromEntries(Object.values(finalPicks).map((p) => [p.id, p.qty])));
+  }
+  function decline() {
+    const rest = { ...picks };
+    group.products.forEach((pr) => delete rest[keyOf(pr)]);
+    goNext(rest);
+  }
+  function accept() {
+    setChoosing(true);
+    if (group.products.length === 1) setOpenName(group.products[0].name);
+  }
+
+  const grid = { display: "grid", gridTemplateColumns: group.products.length === 1 ? "1fr" : "1fr 1fr", gap: 10 };
   return (
     <div className="ch-modal-backdrop" onClick={onClose}>
       <div
         className="ch-modal" role="dialog" aria-modal="true" aria-labelledby="ch-upsell-title"
         onClick={(e) => e.stopPropagation()}
-        style={{ maxHeight: "88vh", display: "flex", flexDirection: "column" }}
+        style={{ maxHeight: "90vh", display: "flex", flexDirection: "column" }}
       >
-        <div style={{ display: "flex", gap: 12, alignItems: "flex-start" }}>
-          <h2 id="ch-upsell-title" className="ch-serif" style={{ fontSize: 20, lineHeight: 1.25, margin: 0, flex: 1 }}>{UPSELL_POPUP_TITLE}</h2>
+        <div style={{ display: "flex", gap: 12, alignItems: "flex-start", marginBottom: 14 }}>
+          <h2 id="ch-upsell-title" className="ch-serif" style={{ fontSize: 20, lineHeight: 1.25, margin: 0, flex: 1 }}>
+            {choosing ? "¿Cuál quieres?" : `¿Quieres añadir a tu carrito nuestro nuevo producto “${group.name}”?`}
+          </h2>
           <button type="button" aria-label="Cerrar" onClick={onClose} style={{ background: "none", border: "none", padding: 6, margin: -6, cursor: "pointer", color: "var(--text-dim)" }}>
             <X size={20} />
           </button>
         </div>
-        <p style={{ color: "var(--text-dim)", fontSize: 13, margin: "6px 0 14px" }}>Toca lo que quieras sumar a tu pedido.</p>
 
-        <div style={{ overflowY: "auto", flex: "1 1 auto", minHeight: 0, display: "flex", flexDirection: "column", gap: 10 }}>
-          {options.map((o) => {
-            const qty = selection[o.product.id] || 0;
-            const selected = qty > 0;
-            const hasPromo = o.model.priceDuo > 0 && o.model.priceDuo < o.model.priceSingle * 2;
-            return (
-              <div
-                key={o.product.id}
-                className={"ch-pay-option" + (selected ? " ch-pay-option-active" : "")}
-                style={{ flexDirection: "column", alignItems: "stretch", gap: 10, marginBottom: 0, flexShrink: 0, cursor: "default" }}
-              >
-                <button
-                  type="button" role="checkbox" aria-checked={selected}
-                  onClick={() => setQty(o, selected ? 0 : 1)}
-                  style={{ display: "flex", gap: 12, alignItems: "flex-start", width: "100%", background: "none", border: "none", padding: 0, textAlign: "left", cursor: "pointer", fontFamily: "inherit", color: "inherit" }}
-                >
-                  {o.model.referenceImage ? (
-                    <img src={o.model.referenceImage} alt="" style={{ width: 64, height: 64, objectFit: "contain", borderRadius: 10, background: "var(--surface-2)", flexShrink: 0 }} />
-                  ) : (
-                    <span className="ch-pay-option-icon"><Gift size={18} /></span>
-                  )}
-                  <span style={{ flex: 1, minWidth: 0 }}>
-                    {o.eyebrow && <span style={{ display: "block", fontSize: 11, color: "var(--text-dim)" }}>{o.eyebrow}</span>}
-                    <span style={{ display: "block", fontSize: 14.5, fontWeight: 600 }}>{o.title}</span>
-                    {o.description && <span style={{ display: "block", fontSize: 12.5, color: "var(--text-dim)", lineHeight: 1.45, marginTop: 3, whiteSpace: "pre-line" }}>{o.description}</span>}
-                    <span style={{ display: "block", marginTop: 6 }}>
-                      <span className="ch-serif" style={{ fontSize: 17, color: "var(--gold)" }}>{formatMoney(o.model.priceSingle)}</span>
-                      {hasPromo && <span style={{ fontSize: 12, color: "var(--text-dim)" }}> · 2 por {formatMoney(o.model.priceDuo)}</span>}
-                    </span>
-                  </span>
-                  <span style={{ width: 22, height: 22, borderRadius: 7, flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "center", border: "1.5px solid " + (selected ? "var(--gold)" : "var(--text-faint)"), background: selected ? "var(--gold)" : "transparent", color: "#14150F" }}>
-                    {selected && <Check size={15} strokeWidth={3} />}
-                  </span>
-                </button>
-                {selected && (
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", borderTop: "1px solid var(--border)", paddingTop: 10 }}>
-                    <span style={{ fontSize: 12.5, color: "var(--text-dim)" }}>{qty >= o.max ? "Es todo lo que queda" : "Cantidad"}</span>
-                    <QuantityStepper qty={qty} onDecrement={() => setQty(o, qty - 1)} onIncrement={() => setQty(o, qty + 1)} />
-                  </div>
-                )}
+        <div style={{ overflowY: "auto", flex: "1 1 auto", minHeight: 0 }}>
+          {!choosing ? (
+            <div style={grid}>
+              {group.products.map((pr) => (
+                <div key={pr.name} style={{ minWidth: 0 }}>
+                  <UpsellPhoto src={pr.image} height={150} />
+                  <div style={{ fontSize: 14, fontWeight: 600, margin: "8px 0 2px", lineHeight: 1.3 }}>{pr.name}</div>
+                  <UpsellPrices options={pr.options} />
+                </div>
+              ))}
+            </div>
+          ) : (
+            <>
+              <div style={grid}>
+                {group.products.map((pr) => {
+                  const pick = picks[keyOf(pr)];
+                  const isOpen = open === pr;
+                  return (
+                    <button
+                      key={pr.name} type="button" aria-pressed={isOpen} onClick={() => setOpenName(pr.name)}
+                      className={"ch-pay-option" + (isOpen ? " ch-pay-option-active" : "")}
+                      style={{ position: "relative", display: "block", margin: 0, padding: 10, textAlign: "left", fontFamily: "inherit", color: "inherit", minWidth: 0 }}
+                    >
+                      <UpsellPhoto src={pr.image} height={104} />
+                      <span style={{ display: "block", fontSize: 13.5, fontWeight: 600, margin: "8px 0 2px", lineHeight: 1.3 }}>{pr.name}</span>
+                      <UpsellPrices options={pr.options} />
+                      {pick && (
+                        <span style={{ position: "absolute", top: 6, right: 6, minWidth: 24, height: 24, padding: "0 7px", borderRadius: 999, background: "var(--gold)", color: "#14150F", border: "2px solid var(--surface)", fontSize: 12, fontWeight: 700, display: "flex", alignItems: "center", justifyContent: "center" }}>{pick.qty}</span>
+                      )}
+                    </button>
+                  );
+                })}
               </div>
-            );
-          })}
+
+              {open && (
+                <div style={{ marginTop: 14 }}>
+                  {open.description && <p style={{ fontSize: 12.5, color: "var(--text-dim)", lineHeight: 1.5, margin: "0 0 12px", whiteSpace: "pre-line" }}>{open.description}</p>}
+                  <div style={{ fontSize: 13.5, fontWeight: 600, marginBottom: 8 }}>¿En qué presentación?</div>
+                  <div role="radiogroup" aria-label="Presentación" style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+                    {open.options.map((o) => {
+                      const on = openOption === o;
+                      const promo = o.model.priceDuo > 0 && o.model.priceDuo < o.model.priceSingle * 2;
+                      return (
+                        <button
+                          key={o.product.id} type="button" role="radio" aria-checked={on}
+                          onClick={() => setPick(open, { id: o.product.id, qty: Math.min(o.max, openPick?.qty || 1) })}
+                          className={"ch-pay-option" + (on ? " ch-pay-option-active" : "")}
+                          style={{ flex: "1 1 120px", margin: 0, fontFamily: "inherit", color: "inherit", textAlign: "left" }}
+                        >
+                          <span style={{ flex: 1, minWidth: 0 }}>
+                            <span style={{ display: "block", fontSize: 13.5, fontWeight: 600 }}>{o.label}</span>
+                            <span className="ch-serif" style={{ fontSize: 16, color: "var(--gold)" }}>{formatMoney(o.model.priceSingle)}</span>
+                            {promo && <span style={{ display: "block", fontSize: 11.5, color: "var(--text-dim)" }}>2 por {formatMoney(o.model.priceDuo)}</span>}
+                          </span>
+                          <span className={"ch-pay-radio" + (on ? " ch-pay-radio-active" : "")} />
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {openOption && (
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginTop: 14 }}>
+                      <span style={{ fontSize: 13, color: "var(--text-dim)" }}>{openPick.qty >= openOption.max ? "Es todo lo que queda" : "Cantidad"}</span>
+                      <QuantityStepper
+                        qty={openPick.qty}
+                        onDecrement={() => setPick(open, { ...openPick, qty: openPick.qty - 1 })}
+                        onIncrement={() => setPick(open, { ...openPick, qty: Math.min(openOption.max, openPick.qty + 1) })}
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+            </>
+          )}
         </div>
 
         <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 16 }}>
-          <button type="button" className="ch-btn ch-btn-primary ch-btn-block" disabled={count === 0} onClick={() => onConfirm(selection)}>
-            {count === 0 ? "Elige un producto" : `Agregar y continuar · +${formatMoney(extra)}`}
-          </button>
-          <button type="button" className="ch-btn ch-btn-ghost ch-btn-block" onClick={onSkip}>No, gracias</button>
+          {choosing ? (
+            <button type="button" className="ch-btn ch-btn-primary ch-btn-block" disabled={chosen.length === 0} onClick={() => goNext(picks)}>
+              {chosen.length > 0 ? `Añadir al carrito · +${formatMoney(extra)}` : open ? "Elige la presentación" : "Elige un producto"}
+            </button>
+          ) : (
+            <button type="button" className="ch-btn ch-btn-primary ch-btn-block" onClick={accept}>Sí, quiero</button>
+          )}
+          <button type="button" className="ch-btn ch-btn-ghost ch-btn-block" onClick={decline}>Por ahora no</button>
         </div>
       </div>
     </div>
@@ -6946,18 +7023,41 @@ function cleanUpsellPrices(priceSingle, priceDuo) {
   return { single, duo };
 }
 
-function AdminUpsellsTab({ loadError, stockLevels, onSetStock, onSetModelAsUpsell, onCreate, onUpdate, onUpdateOption, onDelete }) {
+// Achica la foto antes de guardarla (480 px, fondo blanco) para que la ventana
+// abra rápido. Se guarda dentro de la misma tabla `sabores`.
+function shrinkImage(file) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      const k = Math.min(1, 480 / Math.max(img.width, img.height));
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(img.width * k));
+      canvas.height = Math.max(1, Math.round(img.height * k));
+      const ctx = canvas.getContext("2d");
+      ctx.fillStyle = "#fff";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      URL.revokeObjectURL(url);
+      resolve(canvas.toDataURL("image/jpeg", 0.82));
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error("No se pudo abrir esa imagen. Prueba con una JPG o PNG.")); };
+    img.src = url;
+  });
+}
+
+function AdminUpsellsTab({ loadError, stockLevels, onSetStock, admin }) {
   const [creating, setCreating] = useState(false);
   const [pick, setPick] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
-  const upsells = MODELS.filter(isUpsellModel);
+  const groups = upsellGroups();
   const others = MODELS.filter((m) => !isUpsellModel(m));
 
   async function movePicked() {
     setBusy(true);
     setError(null);
-    const r = await onSetModelAsUpsell(pick, true);
+    const r = await admin.addFromCatalog(pick);
     setBusy(false);
     if (r.ok) setPick(""); else setError(r.error);
   }
@@ -6967,6 +7067,7 @@ function AdminUpsellsTab({ loadError, stockLevels, onSetStock, onSetModelAsUpsel
       <div className="ch-section-title" style={{ marginTop: 18 }}>Upsells</div>
       <p style={{ color: "var(--text-dim)", fontSize: 12.5, marginTop: 0, marginBottom: 12, lineHeight: 1.5 }}>
         Se ofrecen en una ventana cada vez que un cliente continúa con su pedido. No aparecen en el catálogo.
+        Para juntar dos upsells en una sola ventana, ponles el mismo nombre.
       </p>
 
       {loadError && (
@@ -6974,29 +7075,19 @@ function AdminUpsellsTab({ loadError, stockLevels, onSetStock, onSetModelAsUpsel
           No se pudieron leer los upsells. {/upsell/.test(loadError) ? "Falta correr el archivo upsells.sql en Supabase." : loadError}
         </div>
       )}
-
-      {upsells.length === 0 && !loadError && (
+      {groups.length === 0 && !loadError && (
         <div className="ch-card" style={{ fontSize: 13, color: "var(--text-dim)" }}>
-          Todavía no hay upsells. Pasa aquí un producto del catálogo o crea uno nuevo.
+          Todavía no hay upsells. Crea uno nuevo o pasa aquí un producto del catálogo.
         </div>
       )}
-      {upsells.map((model) => (
-        <AdminUpsellCard
-          key={model.id}
-          model={model}
-          stockLevels={stockLevels}
-          onSetStock={onSetStock}
-          onSetModelAsUpsell={onSetModelAsUpsell}
-          onUpdate={onUpdate}
-          onUpdateOption={onUpdateOption}
-          onDelete={onDelete}
-        />
+      {groups.map((g) => (
+        <AdminUpsellGroup key={g.name} group={g} stockLevels={stockLevels} onSetStock={onSetStock} admin={admin} />
       ))}
 
       {creating ? (
         <div className="ch-card" style={{ marginTop: 12 }}>
           <div style={{ fontSize: 13.5, fontWeight: 600, marginBottom: 10 }}>Nuevo upsell</div>
-          <UpsellForm withStock submitLabel="Crear upsell" onSubmit={onCreate} onDone={() => setCreating(false)} />
+          <UpsellProductForm askGroup admin={admin} active onDone={() => setCreating(false)} />
         </div>
       ) : (
         <button className="ch-btn ch-btn-primary ch-btn-block" style={{ marginTop: 12 }} onClick={() => setCreating(true)}>
@@ -7021,53 +7112,16 @@ function AdminUpsellsTab({ loadError, stockLevels, onSetStock, onSetModelAsUpsel
   );
 }
 
-function UpsellForm({ initial, withStock, submitLabel, onSubmit, onDone }) {
-  const [form, setForm] = useState(initial || { name: "", description: "", priceSingle: "", priceDuo: "", stock: "" });
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState(null);
-  const field = (k) => ({ className: "ch-input", value: form[k], onChange: (e) => setForm((f) => ({ ...f, [k]: e.target.value })) });
-
-  async function submit() {
-    setSaving(true);
-    setError(null);
-    const r = await onSubmit(form);
-    setSaving(false);
-    if (r.ok) onDone(); else setError(r.error || "No se pudo guardar.");
-  }
-
-  return (
-    <div>
-      <label style={{ display: "block", marginBottom: 12 }}><span className="ch-label">Título</span><input {...field("name")} /></label>
-      <label style={{ display: "block", marginBottom: 12 }}><span className="ch-label">Descripción</span><textarea {...field("description")} className="ch-input ch-textarea" rows={3} /></label>
-      <div style={{ display: "flex", gap: 8, marginBottom: 12, alignItems: "flex-end" }}>
-        <label style={{ flex: 1, minWidth: 0 }}><span className="ch-label">Precio</span><input {...field("priceSingle")} type="number" min={1} inputMode="numeric" /></label>
-        <label style={{ flex: 1, minWidth: 0 }}><span className="ch-label">Precio por 2 (opcional)</span><input {...field("priceDuo")} type="number" min={1} inputMode="numeric" /></label>
-      </div>
-      {withStock && (
-        <label style={{ display: "block", marginBottom: 12 }}><span className="ch-label">Piezas en stock</span><input {...field("stock")} type="number" min={0} inputMode="numeric" /></label>
-      )}
-      {error && <div style={{ fontSize: 12, color: "var(--rust)", marginBottom: 10 }}>{error}</div>}
-      <div style={{ display: "flex", gap: 8 }}>
-        <button className="ch-btn ch-btn-primary" style={{ flex: 1 }} disabled={saving || !form.name.trim() || !form.priceSingle || (withStock && form.stock === "")} onClick={submit}>{saving ? "Guardando…" : submitLabel}</button>
-        <button className="ch-btn ch-btn-secondary" style={{ flex: 1 }} disabled={saving} onClick={onDone}>Cancelar</button>
-      </div>
-    </div>
-  );
-}
-
-function AdminUpsellCard({ model, stockLevels, onSetStock, onSetModelAsUpsell, onUpdate, onUpdateOption, onDelete }) {
-  const [editing, setEditing] = useState(false);
+function AdminUpsellGroup({ group, stockLevels, onSetStock, admin }) {
+  const [name, setName] = useState(null); // texto en edición, o null
+  const [editing, setEditing] = useState(null); // nombre del producto en edición, "" = nuevo
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
-  const meta = upsellOf(model);
-  const products = PRODUCTS_BY_MODEL[model.id] || [];
-  const hasStock = products.some((p) => isAvailable(p, stockLevels));
-  const hasPromo = model.priceDuo > 0 && model.priceDuo < model.priceSingle * 2;
-  const status = !meta.active
+  const canShow = group.products.some((pr) => pr.options.some((o) => isAvailable(o.product, stockLevels)));
+  const status = !group.active
     ? { text: "Deshabilitado", color: "var(--text-dim)" }
-    : hasStock
-      ? { text: "Habilitado", color: "var(--green)" }
-      : { text: model.available === false ? "Habilitado, pero el producto está pausado: no se muestra" : "Habilitado, pero sin stock: no se muestra", color: "var(--gold)" };
+    : canShow ? { text: "Habilitado", color: "var(--green)" } : { text: "Habilitado, pero sin stock: no se muestra", color: "var(--gold)" };
+  const small = { flex: "1 1 auto", fontSize: 12.5, padding: "10px 14px" };
 
   async function run(action) {
     setBusy(true);
@@ -7075,99 +7129,171 @@ function AdminUpsellCard({ model, stockLevels, onSetStock, onSetModelAsUpsell, o
     const r = await action();
     setBusy(false);
     if (!r.ok) setError(r.error || "No se pudo guardar.");
+    return r.ok;
   }
-  function handleDelete() {
-    if (!window.confirm(`¿Eliminar "${model.name}" y su stock? Esto no se puede deshacer.\n\nSi solo quieres dejar de ofrecerlo, usa Deshabilitar.`)) return;
-    run(() => onDelete(model.id));
+  function confirmDelete(products, label) {
+    if (!window.confirm(`¿Eliminar "${label}" con sus presentaciones y su stock? Esto no se puede deshacer.\n\nSi solo quieres dejar de ofrecerlo, usa el interruptor o pon su stock en 0.`)) return;
+    run(() => admin.deleteProducts(products));
   }
-  const small = { flex: "1 1 auto", fontSize: 12.5, padding: "10px 14px" };
 
   return (
     <div className="ch-card" style={{ marginTop: 10 }}>
-      {editing ? (
-        <UpsellForm
-          initial={{ name: model.name, description: meta.description, priceSingle: String(model.priceSingle ?? ""), priceDuo: hasPromo ? String(model.priceDuo) : "" }}
-          submitLabel="Guardar"
-          onSubmit={(form) => onUpdate(model.id, { name: form.name, description: form.description, priceSingle: form.priceSingle, priceDuo: form.priceDuo })}
-          onDone={() => setEditing(false)}
-        />
+      {name !== null ? (
+        <div>
+          <label style={{ display: "block", marginBottom: 10 }}><span className="ch-label">Nombre del upsell</span><input className="ch-input" value={name} onChange={(e) => setName(e.target.value)} /></label>
+          <div style={{ display: "flex", gap: 8 }}>
+            <button className="ch-btn ch-btn-primary" style={small} disabled={busy || !name.trim()} onClick={async () => { if (await run(() => admin.renameGroup(group, name))) setName(null); }}>{busy ? "Guardando…" : "Guardar nombre"}</button>
+            <button className="ch-btn ch-btn-secondary" style={small} disabled={busy} onClick={() => setName(null)}>Cancelar</button>
+          </div>
+        </div>
       ) : (
-        <>
-          <div style={{ display: "flex", gap: 12, alignItems: "flex-start" }}>
-            <div style={{ flex: 1, minWidth: 0 }}>
-              <div style={{ fontSize: 15, fontWeight: 600 }}>{model.name}</div>
-              <div style={{ fontSize: 12, color: status.color, marginTop: 2 }}>{status.text}</div>
-            </div>
-            <button
-              type="button" role="switch" aria-checked={meta.active} aria-label={`${meta.active ? "Deshabilitar" : "Habilitar"} ${model.name}`}
-              disabled={busy} onClick={() => run(() => onUpdate(model.id, { active: !meta.active }))}
-              style={{ width: 48, height: 28, borderRadius: 999, flexShrink: 0, padding: 3, cursor: "pointer", border: "1px solid " + (meta.active ? "var(--gold)" : "var(--text-faint)"), background: meta.active ? "var(--gold)" : "var(--surface-2)", display: "flex", justifyContent: meta.active ? "flex-end" : "flex-start", alignItems: "center" }}
-            >
-              <span style={{ width: 20, height: 20, borderRadius: 999, background: meta.active ? "#14150F" : "var(--text-dim)" }} />
-            </button>
+        <div style={{ display: "flex", gap: 12, alignItems: "flex-start" }}>
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <div style={{ fontSize: 16, fontWeight: 600 }}>{group.name}</div>
+            <div style={{ fontSize: 12, color: status.color, marginTop: 2 }}>{status.text}</div>
           </div>
-          <div style={{ fontSize: 13, color: "var(--text-dim)", marginTop: 8, lineHeight: 1.5, whiteSpace: "pre-line" }}>{meta.description || "Sin descripción"}</div>
-          <div style={{ marginTop: 8 }}>
-            <span className="ch-serif" style={{ fontSize: 17, color: "var(--gold)" }}>{formatMoney(model.priceSingle)}</span>
-            {hasPromo && <span style={{ fontSize: 12.5, color: "var(--text-dim)" }}> · 2 por {formatMoney(model.priceDuo)}</span>}
-          </div>
-          <div className="ch-flavor-list">
-            {products.map((p) => (
-              <React.Fragment key={p.id}>
-                <AdminStockRow product={p} stock={stockLevels?.[p.id] ?? 0} onSetStock={onSetStock} />
-                {products.length > 1 && <UpsellOptionEditor product={p} onUpdateOption={onUpdateOption} />}
-              </React.Fragment>
-            ))}
-            {products.length === 0 && (
-              <div style={{ fontSize: 12.5, color: "var(--text-dim)", padding: 14 }}>Este producto no tiene sabores ni stock. Agrégale uno en la pestaña Productos para que se pueda ofrecer.</div>
-            )}
-          </div>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 12 }}>
-            <button className="ch-btn ch-btn-secondary" style={small} disabled={busy} onClick={() => setEditing(true)}>Editar</button>
-            <button className="ch-btn ch-btn-secondary" style={small} disabled={busy} onClick={() => run(() => onSetModelAsUpsell(model.id, false))}>Regresar al catálogo</button>
-            <button className="ch-btn ch-btn-secondary" style={{ ...small, color: "var(--rust)" }} disabled={busy} onClick={handleDelete}>Eliminar</button>
-          </div>
-        </>
+          <button
+            type="button" role="switch" aria-checked={group.active} aria-label={`${group.active ? "Deshabilitar" : "Habilitar"} ${group.name}`}
+            disabled={busy} onClick={() => run(() => admin.setActive(group, !group.active))}
+            style={{ width: 48, height: 28, borderRadius: 999, flexShrink: 0, padding: 3, cursor: "pointer", border: "1px solid " + (group.active ? "var(--gold)" : "var(--text-faint)"), background: group.active ? "var(--gold)" : "var(--surface-2)", display: "flex", justifyContent: group.active ? "flex-end" : "flex-start", alignItems: "center" }}
+          >
+            <span style={{ width: 20, height: 20, borderRadius: 999, background: group.active ? "#14150F" : "var(--text-dim)" }} />
+          </button>
+        </div>
       )}
       {error && <div style={{ fontSize: 12, color: "var(--rust)", marginTop: 10 }}>{error}</div>}
+
+      {group.products.map((pr) => (
+        <div key={pr.name} style={{ borderTop: "1px solid var(--border)", marginTop: 14, paddingTop: 14 }}>
+          {editing === pr.name ? (
+            <UpsellProductForm original={pr} groupName={group.name} active={group.active} admin={admin} onDone={() => setEditing(null)} />
+          ) : (
+            <>
+              <div style={{ display: "flex", gap: 12 }}>
+                <div style={{ width: 64, flexShrink: 0 }}><UpsellPhoto src={pr.image} height={64} /></div>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ fontSize: 14.5, fontWeight: 600 }}>{pr.name}</div>
+                  <div style={{ fontSize: 12.5, color: "var(--text-dim)", marginTop: 2, lineHeight: 1.45, whiteSpace: "pre-line" }}>{pr.description || "Sin descripción"}</div>
+                  {!pr.image && <div style={{ fontSize: 12, color: "var(--gold)", marginTop: 2 }}>Falta su imagen</div>}
+                </div>
+              </div>
+              <div className="ch-flavor-list">
+                {pr.options.map((o) => (
+                  <AdminStockRow key={o.product.id} product={{ ...o.product, name: `${o.label} · ${formatMoney(o.model.priceSingle)}` }} stock={stockLevels?.[o.product.id] ?? 0} onSetStock={onSetStock} />
+                ))}
+              </div>
+              <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
+                <button className="ch-btn ch-btn-secondary" style={small} disabled={busy} onClick={() => setEditing(pr.name)}>Editar producto</button>
+                <button className="ch-btn ch-btn-secondary" style={{ ...small, color: "var(--rust)" }} disabled={busy} onClick={() => confirmDelete([pr], pr.name)}>Eliminar producto</button>
+              </div>
+            </>
+          )}
+        </div>
+      ))}
+
+      <div style={{ borderTop: "1px solid var(--border)", marginTop: 14, paddingTop: 14 }}>
+        {editing === "" ? (
+          <UpsellProductForm groupName={group.name} active={group.active} admin={admin} onDone={() => setEditing(null)} />
+        ) : (
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            <button className="ch-btn ch-btn-secondary" style={small} disabled={busy} onClick={() => setEditing("")}>Añadir producto</button>
+            <button className="ch-btn ch-btn-secondary" style={small} disabled={busy} onClick={() => setName(group.name)}>Cambiar nombre</button>
+            <button className="ch-btn ch-btn-secondary" style={small} disabled={busy} onClick={() => run(() => admin.backToCatalog(group))}>Regresar al catálogo</button>
+            {group.products.length > 1 && (
+              <button className="ch-btn ch-btn-secondary" style={{ ...small, color: "var(--rust)" }} disabled={busy} onClick={() => confirmDelete(group.products, group.name)}>Eliminar todo el upsell</button>
+            )}
+          </div>
+        )}
+      </div>
     </div>
   );
 }
 
-// Cuando un upsell tiene varias opciones, cada una sale como su propia tarjeta
-// en la ventana y puede llevar su nombre y descripción.
-function UpsellOptionEditor({ product, onUpdateOption }) {
-  const saved = (product.dbId != null && UPSELL_META.flavors[String(product.dbId)]) || "";
-  const [open, setOpen] = useState(false);
-  const [name, setName] = useState(product.name);
-  const [description, setDescription] = useState(saved);
+const newUpsellOption = (label = "") => ({ key: Math.random(), label, priceSingle: "", priceDuo: "", stock: "" });
+function UpsellProductForm({ original, groupName, active, askGroup, admin, onDone }) {
+  const [group, setGroup] = useState(groupName || "");
+  const [name, setName] = useState(original?.name || "");
+  const [description, setDescription] = useState(original?.description || "");
+  const [image, setImage] = useState(original?.image || "");
+  const [options, setOptions] = useState(() => original
+    ? original.options.map((o) => ({
+        key: o.product.id, option: o, label: o.label, priceSingle: String(o.model.priceSingle ?? ""),
+        priceDuo: o.model.priceDuo > 0 && o.model.priceDuo < o.model.priceSingle * 2 ? String(o.model.priceDuo) : "",
+      }))
+    : [newUpsellOption("Caja"), newUpsellOption("Sobre")]);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState(null);
+  const change = (key, patch) => setOptions((list) => list.map((o) => (o.key === key ? { ...o, ...patch } : o)));
 
-  async function save() {
+  async function pickImage(e) {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    setError(null);
+    try { setImage(await shrinkImage(file)); } catch (err) { setError(err.message); }
+  }
+
+  async function submit() {
+    const labels = options.map((o) => o.label.trim().toLowerCase());
+    const badPrice = options.map((o) => cleanUpsellPrices(o.priceSingle, o.priceDuo).error).find(Boolean);
+    const siblings = upsellGroups().find((g) => g.name === group.trim())?.products || [];
+    const problem = !group.trim() ? "Ponle un nombre al upsell."
+      : !name.trim() ? "Ponle un nombre al producto."
+      : name.trim() !== original?.name && siblings.some((pr) => pr.name === name.trim()) ? "Ya hay un producto con ese nombre en este upsell."
+      : labels.some((l) => !l) ? "Ponle nombre a cada presentación."
+      : new Set(labels).size !== labels.length ? "Hay dos presentaciones con el mismo nombre."
+      : badPrice || null;
+    if (problem) { setError(problem); return; }
+    const removed = (original?.options || []).filter((o) => !options.some((r) => r.option === o));
+    if (removed.length > 0 && !window.confirm(`Se eliminará con su stock: ${removed.map((o) => o.label).join(", ")}. ¿Continuar?`)) return;
     setSaving(true);
     setError(null);
-    const r = await onUpdateOption(product.id, { name, description });
+    const r = await admin.saveProduct({ groupName: group, active, original, form: { name, description, image, options } });
     setSaving(false);
-    if (r.ok) setOpen(false); else setError(r.error);
+    if (r.ok) onDone(); else setError(r.error || "No se pudo guardar.");
   }
 
-  if (!open) {
-    return (
-      <div className="ch-flavor-row">
-        <div style={{ flex: 1, minWidth: 0, fontSize: 12.5, color: "var(--text-dim)" }}>{saved || "Usa la descripción general"}</div>
-        <button className="ch-btn ch-btn-secondary" style={{ padding: "6px 10px", fontSize: 12 }} onClick={() => { setName(product.name); setDescription(saved); setOpen(true); }}>Editar opción</button>
-      </div>
-    );
-  }
   return (
-    <div style={{ padding: 14, borderBottom: "1px solid var(--border)" }}>
-      <label style={{ display: "block", marginBottom: 10 }}><span className="ch-label">Nombre de la opción</span><input className="ch-input" value={name} onChange={(e) => setName(e.target.value)} /></label>
-      <label style={{ display: "block", marginBottom: 10 }}><span className="ch-label">Descripción de la opción</span><textarea className="ch-input ch-textarea" rows={2} value={description} onChange={(e) => setDescription(e.target.value)} /></label>
+    <div>
+      {askGroup && (
+        <label style={{ display: "block", marginBottom: 12 }}><span className="ch-label">Nombre del upsell (sale en la pregunta)</span><input className="ch-input" value={group} onChange={(e) => setGroup(e.target.value)} placeholder="Ej. Cereales" /></label>
+      )}
+      <label style={{ display: "block", marginBottom: 12 }}><span className="ch-label">Nombre del producto</span><input className="ch-input" value={name} onChange={(e) => setName(e.target.value)} /></label>
+      <label style={{ display: "block", marginBottom: 12 }}><span className="ch-label">Descripción</span><textarea className="ch-input ch-textarea" rows={2} value={description} onChange={(e) => setDescription(e.target.value)} /></label>
+      <div style={{ display: "flex", gap: 12, alignItems: "center", marginBottom: 14 }}>
+        <div style={{ width: 72, flexShrink: 0 }}><UpsellPhoto src={image} height={72} /></div>
+        <label style={{ flex: 1, minWidth: 0 }}>
+          <span className="ch-label">Imagen</span>
+          <input type="file" accept="image/*" onChange={pickImage} style={{ width: "100%", fontSize: 12.5, color: "var(--text-dim)" }} />
+        </label>
+      </div>
+
+      <div style={{ fontSize: 13.5, fontWeight: 600, marginBottom: 8 }}>Presentaciones</div>
+      {options.map((o) => (
+        <div key={o.key} style={{ background: "var(--surface-2)", borderRadius: 12, padding: 12, marginBottom: 10 }}>
+          <div style={{ display: "flex", gap: 8, alignItems: "flex-end" }}>
+            <label style={{ flex: 1, minWidth: 0 }}><span className="ch-label">Presentación</span><input className="ch-input" value={o.label} onChange={(e) => change(o.key, { label: e.target.value })} placeholder="Ej. Sobre" /></label>
+            {options.length > 1 && (
+              <button type="button" aria-label={`Quitar ${o.label || "presentación"}`} className="ch-btn ch-btn-secondary" style={{ padding: 13 }} onClick={() => setOptions((list) => list.filter((x) => x.key !== o.key))}><X size={16} /></button>
+            )}
+          </div>
+          <div style={{ display: "flex", gap: 8, marginTop: 8, alignItems: "flex-end" }}>
+            <label style={{ flex: 1, minWidth: 0 }}><span className="ch-label">Precio</span><input className="ch-input" type="number" min={1} inputMode="numeric" value={o.priceSingle} onChange={(e) => change(o.key, { priceSingle: e.target.value })} /></label>
+            <label style={{ flex: 1, minWidth: 0 }}><span className="ch-label">2 por (opcional)</span><input className="ch-input" type="number" min={1} inputMode="numeric" value={o.priceDuo} onChange={(e) => change(o.key, { priceDuo: e.target.value })} /></label>
+            {!o.option && (
+              <label style={{ flex: 1, minWidth: 0 }}><span className="ch-label">Stock</span><input className="ch-input" type="number" min={0} inputMode="numeric" value={o.stock} onChange={(e) => change(o.key, { stock: e.target.value })} /></label>
+            )}
+          </div>
+        </div>
+      ))}
+      <button type="button" className="ch-btn ch-btn-secondary ch-btn-block" style={{ fontSize: 12.5, marginBottom: 12 }} onClick={() => setOptions((list) => [...list, newUpsellOption(list.some((o) => /sobre/i.test(o.label)) ? "" : "Sobre")])}>
+        <Plus size={14} /> Añadir presentación
+      </button>
+
       {error && <div style={{ fontSize: 12, color: "var(--rust)", marginBottom: 10 }}>{error}</div>}
       <div style={{ display: "flex", gap: 8 }}>
-        <button className="ch-btn ch-btn-primary" style={{ flex: 1, fontSize: 12.5 }} disabled={saving || !name.trim()} onClick={save}>Guardar opción</button>
-        <button className="ch-btn ch-btn-secondary" style={{ flex: 1, fontSize: 12.5 }} disabled={saving} onClick={() => setOpen(false)}>Cancelar</button>
+        <button className="ch-btn ch-btn-primary" style={{ flex: 1 }} disabled={saving} onClick={submit}>{saving ? "Guardando…" : "Guardar producto"}</button>
+        <button className="ch-btn ch-btn-secondary" style={{ flex: 1 }} disabled={saving} onClick={onDone}>Cancelar</button>
       </div>
     </div>
   );
@@ -7241,7 +7367,7 @@ function AdminGateView({ onSuccess, onCancel }) {
   );
 }
 
-function AdminView({ customers, orders, stockLevels, onConfirmOrder, onCancelOrder, onUpdateOrderItemQty, onApplyPromoToOrder, onRegisterManualSale, onSetStock, catalogVersion, onAddModel, onUpdateModel, onDeleteModel, onAddFlavor, onDeleteFlavor, upsellError, onSetModelAsUpsell, onCreateUpsell, onUpdateUpsell, onUpdateUpsellOption, onDeleteUpsell, onExit, onRefreshOrders, soundOn, onToggleSound, ordersLoading, rewardsToDeliver, onMarkRewardDelivered }) {
+function AdminView({ customers, orders, stockLevels, onConfirmOrder, onCancelOrder, onUpdateOrderItemQty, onApplyPromoToOrder, onRegisterManualSale, onSetStock, catalogVersion, onAddModel, onUpdateModel, onDeleteModel, onAddFlavor, onDeleteFlavor, upsellError, upsellAdmin, onExit, onRefreshOrders, soundOn, onToggleSound, ordersLoading, rewardsToDeliver, onMarkRewardDelivered }) {
   const [tab, setTab] = useState("pedidos");
   const stats = useMemo(() => computeAdminStats(customers, orders), [customers, orders]);
 
@@ -7347,11 +7473,7 @@ function AdminView({ customers, orders, stockLevels, onConfirmOrder, onCancelOrd
           loadError={upsellError}
           stockLevels={stockLevels}
           onSetStock={onSetStock}
-          onSetModelAsUpsell={onSetModelAsUpsell}
-          onCreate={onCreateUpsell}
-          onUpdate={onUpdateUpsell}
-          onUpdateOption={onUpdateUpsellOption}
-          onDelete={onDeleteUpsell}
+          admin={upsellAdmin}
         />
       ) : (
         <AdminStatsTab stats={stats} stockLevels={stockLevels} customers={customers} orders={orders} />

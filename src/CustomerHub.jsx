@@ -384,14 +384,13 @@ async function attachShippingCosts(orders) {
       if (o.dbOrderId != null && rowById[o.dbOrderId]?.created_at) next = { ...next, orderTime: rowById[o.dbOrderId].created_at };
       if (o.dbOrderId != null && typeof costById[o.dbOrderId] === "number") next = { ...next, shippingCost: costById[o.dbOrderId] };
       if (o.dbOrderId != null && typeof seguroById[o.dbOrderId] === "number") next = { ...next, insuranceRate: seguroById[o.dbOrderId] };
-      // Corrige la fecha: si la que traía el pedido era la fecha UTC de su
-      // created_at / confirmed_at, la cambia por la fecha en hora de México.
+      // La fecha del pedido es el día en que se PIDIÓ, en hora de México. Antes
+      // se usaba el día de la confirmación: un pedido de ayer confirmado hoy se
+      // contaba en las ventas de hoy y le faltaba a las de ayer.
       const row = o.dbOrderId != null ? rowById[o.dbOrderId] : null;
-      if (row && o.date) {
-        for (const ts of [row.confirmed_at, row.created_at]) {
-          if (ts && utcDateStr(ts) === o.date) { const fixed = localDateStr(ts); if (fixed) next = { ...next, date: fixed }; break; }
-        }
-      }
+      const orderedOn = row?.created_at ? localDateStr(row.created_at) : null;
+      if (orderedOn) next = { ...next, date: orderedOn };
+      if (row?.confirmed_at) next = { ...next, confirmedAt: row.confirmed_at };
       return next;
     });
   } catch (e) {
@@ -2454,7 +2453,7 @@ export default function CustomerHub() {
 
     setOrders((o) => ({
       ...o,
-      [customerId]: (o[customerId] || []).map((ord) => ord.id === orderId ? { ...ord, status: "Completado", dbOrderId: saleResult.pedidoId ?? ord.dbOrderId } : ord),
+      [customerId]: (o[customerId] || []).map((ord) => ord.id === orderId ? { ...ord, status: "Completado", confirmedAt: new Date().toISOString(), dbOrderId: saleResult.pedidoId ?? ord.dbOrderId } : ord),
     }));
 
     setCustomers((cs) => cs.map((c) => c.id === customerId
@@ -5723,10 +5722,8 @@ function LockedState({ onLogin, message, cta }) {
    son demo/locales; para que reflejen a todos los clientes reales hace falta
    mover customers/orders a un backend (ver nota de arquitectura al final).
 ============================================================================ */
-function AdminOrdersTab({ stats, customers, onConfirmOrder, onCancelOrder, onUpdateOrderItemQty, onApplyPromoToOrder, onRefresh, refreshing, soundOn, onToggleSound, rewardsToDeliver = [], onMarkRewardDelivered }) {
+function AdminOrdersTab({ stats, customers, onConfirmOrder, onCancelOrder, onUpdateOrderItemQty, onApplyPromoToOrder, onRefresh, refreshing, soundOn, onToggleSound, rewardsToDeliver = [], onMarkRewardDelivered, onOpenHistory }) {
   const customerById = (id) => customers.find((c) => c.id === id);
-  const statusColor = (s) => s === "Completado" ? "var(--green)" : s === "Cancelado" ? "var(--text-faint)" : "var(--gold)";
-  const history = [...stats.allOrders].sort((a, b) => (a.date < b.date ? 1 : -1));
   const [confirmingId, setConfirmingId] = useState(null);
   const [confirmError, setConfirmError] = useState(null); // { orderId, text }
   const [syncInfo, setSyncInfo] = useState(null); // resultado de la última lectura a Supabase
@@ -5929,29 +5926,130 @@ function AdminOrdersTab({ stats, customers, onConfirmOrder, onCancelOrder, onUpd
         </>
       )}
 
-      <div className="ch-section-title" style={{ marginTop: 22 }}>Historial de pedidos (todos)</div>
-      <div className="ch-card">
-        {history.length === 0 ? (
-          <EmptyRow text="Todavía no hay pedidos registrados." />
-        ) : history.map((o) => (
-          <div key={o.id} style={{ padding: "9px 0", borderBottom: "1px solid var(--border)" }}>
-            <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13 }}>
-              <span>
-                {customerById(o.customerId)?.name || "Cliente"}
-                {customerById(o.customerId)?.status === "provisional" && (
-                  <span style={{ color: "var(--gold)", fontWeight: 600 }}> · Sin registrar</span>
-                )}
-                {" "}· Folio {o.id}
-              </span>
-              <span style={{ color: statusColor(o.status), fontWeight: 600 }}>{o.status}</span>
-            </div>
-            <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5, color: "var(--text-faint)", marginTop: 2 }}>
-              <span>{formatDate(o.date)}{o.orderTime ? ` · ${formatTime(o.orderTime)}` : ""} · {o.origin === "whatsapp" ? "WhatsApp" : "Página"} · {(o.items || []).reduce((s, i) => s + i.qty, 0)} pzs{typeof o.shippingCost === "number" ? ` · Envío ${formatMoney(o.shippingCost)}` : ""}{seguroDe(o.items, o.insuranceRate) > 0 ? ` · Seguro ${formatMoney(seguroDe(o.items, o.insuranceRate))}` : ""}</span>
-              <span>{formatMoney(o.total)}</span>
-            </div>
-          </div>
+      <button className="ch-btn ch-btn-secondary ch-btn-block" style={{ marginTop: 22 }} onClick={onOpenHistory}>
+        <Clock size={16} /> Ver historial de pedidos
+      </button>
+    </div>
+  );
+}
+
+/* ============================================================================
+   HISTORIAL DE PEDIDOS
+   Los mismos datos que se ven al confirmar, para consultarlos después. Usa la
+   misma fecha que Estadísticas (el día en que se pidió), así los números de un
+   día siempre coinciden en las dos pestañas.
+============================================================================ */
+function AdminHistoryTab({ allOrders, customers }) {
+  const today = localDateStr();
+  const yesterday = localDateStr(new Date(Date.now() - 86400000));
+  const [status, setStatus] = useState("Completado");
+  const [day, setDay] = useState(""); // "" = todos los días
+  const [search, setSearch] = useState("");
+  const [limit, setLimit] = useState(30);
+  const customerById = (id) => customers.find((c) => c.id === id);
+
+  const q = search.trim().toLowerCase();
+  const rows = allOrders
+    .filter((o) => status === "todos" || o.status === status)
+    .filter((o) => !day || o.date === day)
+    .filter((o) => {
+      if (!q) return true;
+      const c = customerById(o.customerId);
+      return [c?.name, c?.phone, o.id, o.address].some((v) => String(v || "").toLowerCase().includes(q));
+    })
+    .sort((a, b) => (a.date === b.date ? String(b.orderTime || "").localeCompare(String(a.orderTime || "")) : a.date < b.date ? 1 : -1));
+  const pieces = rows.reduce((n, o) => n + countItems(o.items), 0);
+  const total = rows.reduce((n, o) => n + (o.total || 0), 0);
+
+  const chip = (on) => ({
+    background: on ? "var(--gold)" : "var(--surface-2)", color: on ? "#14150F" : "var(--text-dim)",
+    border: "1px solid var(--border)", borderRadius: 999, padding: "8px 14px", fontSize: 12.5, fontWeight: 600,
+    fontFamily: "'Inter', sans-serif", cursor: "pointer",
+  });
+  const change = (fn) => (v) => { fn(v); setLimit(30); };
+
+  return (
+    <div>
+      <div className="ch-section-title" style={{ marginTop: 18, marginBottom: 10 }}>Historial de pedidos</div>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+        {[["Completado", "Entregados"], ["Pendiente", "Pendientes"], ["Cancelado", "Cancelados"], ["todos", "Todos"]].map(([id, label]) => (
+          <button key={id} type="button" aria-pressed={status === id} style={chip(status === id)} onClick={() => change(setStatus)(id)}>{label}</button>
         ))}
       </div>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 10, alignItems: "center" }}>
+        {[["", "Todos los días"], [today, "Hoy"], [yesterday, "Ayer"]].map(([id, label]) => (
+          <button key={label} type="button" aria-pressed={day === id} style={chip(day === id)} onClick={() => change(setDay)(id)}>{label}</button>
+        ))}
+        <input type="date" aria-label="Elegir día" className="ch-input" value={day} max={today} onChange={(e) => change(setDay)(e.target.value)} style={{ width: 160, padding: "7px 10px", fontSize: 12.5, colorScheme: "dark" }} />
+      </div>
+      <input className="ch-input" aria-label="Buscar pedido" value={search} onChange={(e) => change(setSearch)(e.target.value)} placeholder="Buscar por cliente, teléfono, folio o dirección" style={{ marginTop: 10 }} />
+
+      <div className="ch-card" style={{ margin: "14px 0", padding: "10px 18px" }}>
+        <Row label="Pedidos" value={rows.length} bold />
+        <Row label="Piezas" value={pieces} />
+        <Row label="Venta (sin envío ni seguro)" value={formatMoney(total)} bold />
+      </div>
+
+      {rows.length === 0 && <div className="ch-card"><EmptyRow text="No hay pedidos con estos filtros." /></div>}
+      {rows.slice(0, limit).map((o) => <HistoryOrderCard key={o.id} order={o} customer={customerById(o.customerId)} />)}
+      {rows.length > limit && (
+        <button type="button" className="ch-btn ch-btn-secondary ch-btn-block" onClick={() => setLimit((n) => n + 30)}>Ver más ({rows.length - limit})</button>
+      )}
+    </div>
+  );
+}
+
+function HistoryOrderCard({ order, customer }) {
+  const statusColor = order.status === "Completado" ? "var(--green)" : order.status === "Cancelado" ? "var(--text-dim)" : "var(--gold)";
+  const insurance = seguroDe(order.items, order.insuranceRate);
+  const shipping = typeof order.shippingCost === "number" ? order.shippingCost : null;
+  const promo = (order.items || []).reduce((n, i) => n + i.price * i.qty, 0) - (order.subtotal ?? order.total + (order.creditUsed || 0));
+  return (
+    <div className="ch-card" style={{ marginBottom: 10 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", gap: 10, alignItems: "baseline" }}>
+        <div style={{ fontWeight: 600, fontSize: 14.5, minWidth: 0 }}>
+          {customer?.name || "Cliente"}
+          {customer?.status === "provisional" && <span style={{ color: "var(--gold)" }}> · Sin registrar</span>}
+        </div>
+        <span style={{ color: statusColor, fontWeight: 600, fontSize: 12.5, flexShrink: 0 }}>{order.status === "Completado" ? "Entregado" : order.status}</span>
+      </div>
+      {customer?.phone && <div style={{ fontSize: 12.5, color: "var(--text-dim)", marginTop: 2 }}>{customer.phone}</div>}
+      <div style={{ fontSize: 12, color: "var(--text-dim)", marginTop: 4, lineHeight: 1.5 }}>
+        Folio {order.id} · {order.origin === "whatsapp" ? "Venta manual (WhatsApp)" : "Página"}
+        <br />Pedido: {formatDate(order.date)}{order.orderTime ? `, ${formatTime(order.orderTime)}` : ""}
+        {order.confirmedAt && order.status === "Completado" && <><br />Confirmado: {formatDate(localDateStr(order.confirmedAt))}, {formatTime(order.confirmedAt)}</>}
+      </div>
+
+      <div style={{ marginTop: 10 }}>
+        {(order.items || []).map((it, idx) => {
+          const model = MODELS.find((m) => m.id === resolveItemModelId(it));
+          return (
+            <div key={idx} style={{ display: "flex", justifyContent: "space-between", gap: 10, fontSize: 13, padding: "5px 0" }}>
+              <span style={{ minWidth: 0 }}>
+                <strong>{it.qty} x</strong> {it.name}
+                {model && <span style={{ color: "var(--text-dim)" }}> · {`${model.name} ${model.subtitle || ""}`.trim()}</span>}
+              </span>
+              <span style={{ color: "var(--text-dim)", flexShrink: 0 }}>{formatMoney(it.price)} c/u</span>
+            </div>
+          );
+        })}
+      </div>
+
+      <div style={{ borderTop: "1px solid var(--border)", marginTop: 6 }}>
+        {promo > 0 && <Row label="Descuento por promo 2x" value={"–" + formatMoney(promo)} />}
+        {order.creditUsed > 0 && <Row label="Crédito de recompensas" value={"–" + formatMoney(order.creditUsed)} />}
+        <Row label="Productos" value={formatMoney(order.total)} />
+        {insurance > 0 && <Row label={`Seguro (${countItems(order.items)} × ${formatMoney(order.insuranceRate)})`} value={formatMoney(insurance)} />}
+        {shipping !== null && <Row label="Envío (repartidor)" value={formatMoney(shipping)} />}
+        <Row label={order.status === "Completado" ? "Total cobrado" : "Total"} value={formatMoney(order.total + insurance + (shipping || 0))} bold />
+        <Row label="Método de pago" value={paymentLabel(order.paymentMethod)} />
+      </div>
+      {order.address && (
+        <div style={{ fontSize: 12.5, color: "var(--text-dim)", marginTop: 8, lineHeight: 1.5 }}>
+          <MapPin size={13} style={{ verticalAlign: "-2px" }} /> {order.address}
+          {order.reference && <div>Referencia: {order.reference}</div>}
+        </div>
+      )}
     </div>
   );
 }
@@ -6233,7 +6331,7 @@ function AdminStatsTab({ stats, stockLevels, customers, orders }) {
 
       <div className="ch-section-title" style={{ marginTop: 22 }}>Ventas por día</div>
       <p style={{ color: "var(--text-faint)", fontSize: 11.5, marginTop: -6, marginBottom: 8 }}>
-        El día de hoy se actualiza solo, con cada pedido que se confirma o venta manual que se registra.
+        Solo pedidos confirmados. Cada uno cuenta en el día en que el cliente lo pidió, aunque lo confirmes después.
       </p>
       <div className="ch-card">
         {dailyStats.length === 0 ? (
@@ -7115,6 +7213,7 @@ function AdminUpsellsTab({ loadError, stockLevels, onSetStock, admin }) {
 function AdminUpsellGroup({ group, stockLevels, onSetStock, admin }) {
   const [name, setName] = useState(null); // texto en edición, o null
   const [editing, setEditing] = useState(null); // nombre del producto en edición, "" = nuevo
+  const [addSobre, setAddSobre] = useState(false); // abrir el formulario con el sobre listo para llenar
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
   const canShow = group.products.some((pr) => pr.options.some((o) => isAvailable(o.product, stockLevels)));
@@ -7166,7 +7265,7 @@ function AdminUpsellGroup({ group, stockLevels, onSetStock, admin }) {
       {group.products.map((pr) => (
         <div key={pr.name} style={{ borderTop: "1px solid var(--border)", marginTop: 14, paddingTop: 14 }}>
           {editing === pr.name ? (
-            <UpsellProductForm original={pr} groupName={group.name} active={group.active} admin={admin} onDone={() => setEditing(null)} />
+            <UpsellProductForm original={pr} withSobre={addSobre} groupName={group.name} active={group.active} admin={admin} onDone={() => setEditing(null)} />
           ) : (
             <>
               <div style={{ display: "flex", gap: 12 }}>
@@ -7182,8 +7281,13 @@ function AdminUpsellGroup({ group, stockLevels, onSetStock, admin }) {
                   <AdminStockRow key={o.product.id} product={{ ...o.product, name: `${o.label} · ${formatMoney(o.model.priceSingle)}` }} stock={stockLevels?.[o.product.id] ?? 0} onSetStock={onSetStock} />
                 ))}
               </div>
+              {!pr.options.some((o) => /sobre/i.test(o.label)) && (
+                <button className="ch-btn ch-btn-primary ch-btn-block" style={{ marginTop: 10, fontSize: 13 }} disabled={busy} onClick={() => { setAddSobre(true); setEditing(pr.name); }}>
+                  <Plus size={15} /> Poner precio por sobre
+                </button>
+              )}
               <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
-                <button className="ch-btn ch-btn-secondary" style={small} disabled={busy} onClick={() => setEditing(pr.name)}>Editar producto</button>
+                <button className="ch-btn ch-btn-secondary" style={small} disabled={busy} onClick={() => { setAddSobre(false); setEditing(pr.name); }}>Editar producto</button>
                 <button className="ch-btn ch-btn-secondary" style={{ ...small, color: "var(--rust)" }} disabled={busy} onClick={() => confirmDelete([pr], pr.name)}>Eliminar producto</button>
               </div>
             </>
@@ -7210,16 +7314,16 @@ function AdminUpsellGroup({ group, stockLevels, onSetStock, admin }) {
 }
 
 const newUpsellOption = (label = "") => ({ key: Math.random(), label, priceSingle: "", priceDuo: "", stock: "" });
-function UpsellProductForm({ original, groupName, active, askGroup, admin, onDone }) {
+function UpsellProductForm({ original, withSobre, groupName, active, askGroup, admin, onDone }) {
   const [group, setGroup] = useState(groupName || "");
   const [name, setName] = useState(original?.name || "");
   const [description, setDescription] = useState(original?.description || "");
   const [image, setImage] = useState(original?.image || "");
   const [options, setOptions] = useState(() => original
-    ? original.options.map((o) => ({
+    ? [...original.options.map((o) => ({
         key: o.product.id, option: o, label: o.label, priceSingle: String(o.model.priceSingle ?? ""),
         priceDuo: o.model.priceDuo > 0 && o.model.priceDuo < o.model.priceSingle * 2 ? String(o.model.priceDuo) : "",
-      }))
+      })), ...(withSobre ? [newUpsellOption("Sobre")] : [])]
     : [newUpsellOption("Caja"), newUpsellOption("Sobre")]);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState(null);
@@ -7278,7 +7382,7 @@ function UpsellProductForm({ original, groupName, active, askGroup, admin, onDon
             )}
           </div>
           <div style={{ display: "flex", gap: 8, marginTop: 8, alignItems: "flex-end" }}>
-            <label style={{ flex: 1, minWidth: 0 }}><span className="ch-label">Precio</span><input className="ch-input" type="number" min={1} inputMode="numeric" value={o.priceSingle} onChange={(e) => change(o.key, { priceSingle: e.target.value })} /></label>
+            <label style={{ flex: 1, minWidth: 0 }}><span className="ch-label">{o.label.trim() ? `Precio por ${o.label.trim().toLowerCase()}` : "Precio"}</span><input className="ch-input" type="number" min={1} inputMode="numeric" value={o.priceSingle} onChange={(e) => change(o.key, { priceSingle: e.target.value })} /></label>
             <label style={{ flex: 1, minWidth: 0 }}><span className="ch-label">2 por (opcional)</span><input className="ch-input" type="number" min={1} inputMode="numeric" value={o.priceDuo} onChange={(e) => change(o.key, { priceDuo: e.target.value })} /></label>
             {!o.option && (
               <label style={{ flex: 1, minWidth: 0 }}><span className="ch-label">Stock</span><input className="ch-input" type="number" min={0} inputMode="numeric" value={o.stock} onChange={(e) => change(o.key, { stock: e.target.value })} /></label>
@@ -7400,6 +7504,13 @@ function AdminView({ customers, orders, stockLevels, onConfirmOrder, onCancelOrd
           Pedidos{stats.pendingOrders.length > 0 ? ` (${stats.pendingOrders.length})` : ""}
         </button>
         <button
+          className={"ch-btn " + (tab === "historial" ? "ch-btn-primary" : "ch-btn-secondary")}
+          style={{ flex: "0 0 auto", padding: "11px 16px", fontSize: 13 }}
+          onClick={() => setTab("historial")}
+        >
+          Historial
+        </button>
+        <button
           className={"ch-btn " + (tab === "venta" ? "ch-btn-primary" : "ch-btn-secondary")}
           style={{ flex: "0 0 auto", padding: "11px 16px", fontSize: 13 }}
           onClick={() => setTab("venta")}
@@ -7450,7 +7561,10 @@ function AdminView({ customers, orders, stockLevels, onConfirmOrder, onCancelOrd
           refreshing={ordersLoading}
           rewardsToDeliver={rewardsToDeliver}
           onMarkRewardDelivered={onMarkRewardDelivered}
+          onOpenHistory={() => setTab("historial")}
         />
+      ) : tab === "historial" ? (
+        <AdminHistoryTab allOrders={stats.allOrders} customers={customers} />
       ) : tab === "venta" ? (
         <AdminManualSaleTab
           customers={customers}
